@@ -334,6 +334,11 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
 
         // Events for all sources (display or camera)
         switch (type) {
+            case ControlMessage.TYPE_REQUEST_SYNC_FRAME:
+                if (surfaceCapture != null) {
+                    surfaceCapture.getCaptureControl().requestSyncFrame();
+                }
+                return true;
             case ControlMessage.TYPE_RESET_VIDEO:
                 resetVideo();
                 return true;

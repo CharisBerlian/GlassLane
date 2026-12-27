@@ -66,6 +66,24 @@ bool
 sc_adb_push(struct sc_intr *intr, const char *serial, const char *local,
             const char *remote, unsigned flags);
 
+/**
+ * Retrieve the size of a regular file on the device, in bytes
+ *
+ * Return false on error (in particular if the file does not exist).
+ */
+bool
+sc_adb_get_file_size(struct sc_intr *intr, const char *serial,
+                     const char *remote, uint64_t *size, unsigned flags);
+
+/**
+ * Execute `adb shell rm -f <pattern>`
+ *
+ * The pattern is expanded by the device shell.
+ */
+bool
+sc_adb_remove(struct sc_intr *intr, const char *serial, const char *pattern,
+              unsigned flags);
+
 bool
 sc_adb_install(struct sc_intr *intr, const char *serial, const char *local,
                unsigned flags);

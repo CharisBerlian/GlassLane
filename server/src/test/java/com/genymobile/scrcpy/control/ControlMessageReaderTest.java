@@ -16,6 +16,14 @@ import java.util.Arrays;
 public class ControlMessageReaderTest {
 
     @Test
+    public void testParseRequestSyncFrame() throws IOException {
+        ByteArrayInputStream input = new ByteArrayInputStream(new byte[] {23, ControlMessage.TYPE_RESET_VIDEO});
+        ControlMessageReader reader = new ControlMessageReader(input);
+        Assert.assertEquals(ControlMessage.TYPE_REQUEST_SYNC_FRAME, reader.read().getType());
+        Assert.assertEquals(ControlMessage.TYPE_RESET_VIDEO, reader.read().getType());
+    }
+
+    @Test
     public void testParseKeycodeEvent() throws IOException {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         DataOutputStream dos = new DataOutputStream(bos);

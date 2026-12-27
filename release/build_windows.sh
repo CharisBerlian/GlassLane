@@ -2,10 +2,6 @@
 set -ex
 
 case "$1" in
-    32)
-        WINXX=win32
-        BUILD_TYPE=cross
-        ;;
     64)
         WINXX=win64
         BUILD_TYPE=cross
@@ -20,7 +16,7 @@ case "$1" in
         BUILD_TYPE=native
         ;;
     *)
-        echo "ERROR: $0 must be called with one argument: 32, 64 or arm64" >&2
+        echo "ERROR: $0 must be called with one argument: 64 or arm64" >&2
         exit 1
         ;;
 esac
@@ -66,10 +62,8 @@ ninja -C "$WINXX_BUILD_DIR"
 # Group intermediate outputs into a 'dist' directory
 mkdir -p "$WINXX_BUILD_DIR/dist"
 cp "$WINXX_BUILD_DIR"/app/scrcpy.exe "$WINXX_BUILD_DIR/dist/"
-cp app/data/scrcpy-noconsole.vbs "$WINXX_BUILD_DIR/dist/"
 cp app/data/scrcpy.png "$WINXX_BUILD_DIR/dist/"
 cp app/data/disconnected.png "$WINXX_BUILD_DIR/dist/"
-cp app/data/open_a_terminal_here.bat "$WINXX_BUILD_DIR/dist/"
 cp LICENSE "$WINXX_BUILD_DIR/dist/LICENSE.txt"
 cp "$DEPS_INSTALL_DIR"/bin/*.dll "$WINXX_BUILD_DIR/dist/"
 cp -r "$ADB_INSTALL_DIR"/. "$WINXX_BUILD_DIR/dist/"

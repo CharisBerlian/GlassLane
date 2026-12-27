@@ -114,6 +114,12 @@ enum {
     OPT_HWDEC,
     OPT_VD_NAME,
     OPT_VD_DESKTOP_MODE,
+    OPT_DIRECT_TCP,
+    OPT_DIRECT_UDP,
+    OPT_DIRECT_UDP_PRIORITY,
+    OPT_DIRECT_UDP_RESEND,
+    OPT_PRINT_UDP_STATS,
+    OPT_LIMIT_VIDEO_BIT_RATE,
 };
 
 struct sc_option {
@@ -357,6 +363,46 @@ static const struct sc_option options[] = {
                 "Also see -e (--select-tcpip).",
     },
     {
+        .longopt_id = OPT_DIRECT_TCP,
+        .longopt = "direct-tcp",
+        .text = "Connect directly to the device over the network (TCP), without "
+                "adb tunnel (adb is still used to start the server).\n"
+                "The streams are not encrypted, so it must only be used on a "
+                "trusted network.\n"
+                "The device IP address is detected automatically, unless "
+                "--tunnel-host is set.\n"
+                "The device listens on the port specified by --tunnel-port if "
+                "it is set, or on the first port of -p/--port otherwise.",
+    },
+    {
+        .longopt_id = OPT_DIRECT_UDP,
+        .longopt = "direct-udp",
+        .text = "Same as --direct-tcp, but receive the video stream over UDP, "
+                "to reduce latency on lossy networks.\n"
+                "On packet loss, a new key frame is requested to the device "
+                "(this requires control to be enabled).",
+    },
+    {
+        .longopt_id = OPT_DIRECT_UDP_PRIORITY,
+        .longopt = "direct-udp-priority",
+        .argdesc = "value",
+        .text = "Set the network priority of the --direct-udp video stream "
+                "over the other traffic of the device.\n"
+                "Possible values are \"high\", \"normal\" and \"low\".\n"
+                "\"low\" lets the other apps (for example an online game) send "
+                "their packets first. \"normal\" and \"low\" also queue less "
+                "video on the device when the network is slow.\n"
+                "Default is \"high\".",
+    },
+    {
+        .longopt_id = OPT_DIRECT_UDP_RESEND,
+        .longopt = "direct-udp-resend",
+        .text = "Request the lost packets of the --direct-udp video stream "
+                "again, instead of waiting for a new key frame.\n"
+                "It works best with a --video-buffer of about 50 ms, to hide "
+                "the delay.",
+    },
+    {
         .longopt_id = OPT_DISABLE_SCREENSAVER,
         .longopt = "disable-screensaver",
         .text = "Disable screensaver while scrcpy is running.",
@@ -497,6 +543,13 @@ static const struct sc_option options[] = {
                 "on Ctrl+v (like MOD+Shift+v).\n"
                 "This is a workaround for some devices not behaving as "
                 "expected when setting the device clipboard programmatically.",
+    },
+    {
+        .longopt_id = OPT_LIMIT_VIDEO_BIT_RATE,
+        .longopt = "limit-video-bit-rate",
+        .text = "Continuously adapt the bit rate requested to the encoder so that "
+                "the actual bit rate does not exceed --video-bit-rate.\n"
+                "Some encoders exceed it by far otherwise.",
     },
     {
         .longopt_id = OPT_LIST_APPS,
@@ -785,6 +838,12 @@ static const struct sc_option options[] = {
         .longopt = "print-fps",
         .text = "Start FPS counter, to print framerate logs to the console. "
                 "It can be started or stopped at any time with MOD+i.",
+    },
+    {
+        .longopt_id = OPT_PRINT_UDP_STATS,
+        .longopt = "print-udp-stats",
+        .text = "Print the packets and frames lost by the --direct-udp video "
+                "stream, every 10 seconds and on exit.",
     },
     {
         .longopt_id = OPT_PUSH_TARGET,
@@ -1727,6 +1786,26 @@ parse_display_ime_policy(const char *s, enum sc_display_ime_policy *policy) {
     }
     LOGE("Unsupported display IME policy: %s (expected local, fallback or "
          "hide)", s);
+    return false;
+}
+
+static bool
+parse_direct_udp_priority(const char *s,
+                          enum sc_direct_udp_priority *priority) {
+    if (!strcmp(s, "high")) {
+        *priority = SC_DIRECT_UDP_PRIORITY_HIGH;
+        return true;
+    }
+    if (!strcmp(s, "normal")) {
+        *priority = SC_DIRECT_UDP_PRIORITY_NORMAL;
+        return true;
+    }
+    if (!strcmp(s, "low")) {
+        *priority = SC_DIRECT_UDP_PRIORITY_LOW;
+        return true;
+    }
+    LOGE("Unsupported direct UDP priority: %s (expected high, normal or low)",
+         s);
     return false;
 }
 
@@ -2786,6 +2865,27 @@ parse_args_with_getopt(struct scrcpy_cli_args *args, int argc, char *argv[],
             case OPT_FORCE_ADB_FORWARD:
                 opts->force_adb_forward = true;
                 break;
+            case OPT_DIRECT_TCP:
+                opts->direct_tcp = true;
+                break;
+            case OPT_DIRECT_UDP:
+                opts->direct_udp = true;
+                break;
+            case OPT_DIRECT_UDP_RESEND:
+                opts->direct_udp_resend = true;
+                break;
+            case OPT_LIMIT_VIDEO_BIT_RATE:
+                opts->limit_video_bit_rate = true;
+                break;
+            case OPT_PRINT_UDP_STATS:
+                opts->print_udp_stats = true;
+                break;
+            case OPT_DIRECT_UDP_PRIORITY:
+                if (!parse_direct_udp_priority(optarg,
+                                               &opts->direct_udp_priority)) {
+                    return false;
+                }
+                break;
             case OPT_DISABLE_SCREENSAVER:
                 opts->disable_screensaver = true;
                 break;
@@ -3320,7 +3420,33 @@ validate_args(struct scrcpy_cli_args *args) {
         return false;
     }
 
-    if ((opts->tunnel_host || opts->tunnel_port) && !opts->force_adb_forward) {
+    if (opts->direct_udp) {
+        // Only the video stream is transmitted over UDP
+        opts->direct_tcp = true;
+
+        if (opts->video && !opts->control) {
+            LOGW("--direct-udp without control: key frames cannot be requested "
+                 "on packet loss");
+        }
+    }
+
+    if (opts->direct_udp_priority != SC_DIRECT_UDP_PRIORITY_HIGH
+            && !opts->direct_udp) {
+        LOGW("--direct-udp-priority has no effect without --direct-udp");
+    }
+
+    if ((opts->direct_udp_resend || opts->print_udp_stats)
+            && !opts->direct_udp) {
+        LOGW("--direct-udp-resend and --print-udp-stats have no effect without "
+             "--direct-udp");
+    }
+
+    if (opts->direct_tcp && opts->force_adb_forward) {
+        LOGW("--force-adb-forward is ignored with --direct-tcp/--direct-udp");
+    }
+
+    if ((opts->tunnel_host || opts->tunnel_port) && !opts->force_adb_forward
+            && !opts->direct_tcp) {
         LOGI("Tunnel host/port is set, "
              "--force-adb-forward automatically enabled.");
         opts->force_adb_forward = true;

@@ -1,5 +1,6 @@
 build/
 /dist/
+/dist-*/
 /build-*/
 /build_*/
 /release-*/

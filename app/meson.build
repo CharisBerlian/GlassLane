@@ -45,6 +45,7 @@ src = [
     'src/interop/interop_software.c',
     'src/trait/frame_source.c',
     'src/trait/packet_source.c',
+    'src/udp_auth.c',
     'src/uhid/gamepad_uhid.c',
     'src/uhid/keyboard_uhid.c',
     'src/uhid/mouse_uhid.c',
@@ -63,6 +64,7 @@ src = [
     'src/util/process.c',
     'src/util/process_intr.c',
     'src/util/rand.c',
+    'src/util/secure_rand.c',
     'src/util/sdl.c',
     'src/util/strbuf.c',
     'src/util/str.c',
@@ -177,6 +179,7 @@ endif
 if host_machine.system() == 'windows'
     dependencies += cc.find_library('mingw32')
     dependencies += cc.find_library('ws2_32')
+    dependencies += cc.find_library('bcrypt')
 endif
 
 check_functions = [
@@ -244,24 +247,10 @@ executable('scrcpy', src,
 # <https://mesonbuild.com/Builtin-options.html#directories>
 datadir = get_option('datadir') # by default 'share'
 
-install_man('scrcpy.1')
 install_data('data/scrcpy.png',
              install_dir: datadir / 'icons/hicolor/256x256/apps')
 install_data('data/disconnected.png',
              install_dir: datadir / 'icons/hicolor/256x256/apps')
-install_data('data/zsh-completion/_scrcpy',
-             install_dir: datadir / 'zsh/site-functions')
-install_data('data/bash-completion/scrcpy',
-             install_dir: datadir / 'bash-completion/completions')
-
-# Desktop entry file for application launchers
-if host_machine.system() == 'linux'
-    # Install a launcher (ex: /usr/local/share/applications/scrcpy.desktop)
-    install_data('data/scrcpy.desktop',
-                 install_dir: datadir / 'applications')
-    install_data('data/scrcpy-console.desktop',
-                 install_dir: datadir / 'applications')
-endif
 
 
 ### TESTS
@@ -326,6 +315,22 @@ if get_option('buildtype') == 'debug'
         ['test_timeout', [
             'tests/test_timeout.c',
             'src/util/timeout.c',
+            'src/util/thread.c',
+            'src/util/tick.c',
+        ]],
+        ['test_udp_auth', [
+            'tests/test_udp_auth.c',
+            'src/udp_auth.c',
+            'src/util/log.c',
+            'src/util/secure_rand.c',
+        ]],
+        ['test_udp_receiver', [
+            'tests/test_udp_receiver.c', # it includes demuxer.c
+            'src/packet_merger.c',
+            'src/trait/packet_source.c',
+            'src/udp_auth.c',
+            'src/util/log.c',
+            'src/util/net.c',
             'src/util/thread.c',
             'src/util/tick.c',
         ]],

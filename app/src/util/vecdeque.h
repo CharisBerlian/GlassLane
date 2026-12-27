@@ -336,6 +336,17 @@ sc_vecdeque_growsize_(size_t value)
 })
 
 /**
+ * Return a pointer to the last pushed item (still in the VecDeque)
+ *
+ * It is an error to call this function if the VecDeque is empty.
+ */
+#define sc_vecdeque_lastref(pv) \
+({ \
+    assert(!sc_vecdeque_is_empty(pv)); \
+    &(pv)->data[((pv)->origin + (pv)->size - 1) % (pv)->cap]; \
+})
+
+/**
  * Push an item
  *
  * It does not attempt to resize the VecDeque. It is an error to this function

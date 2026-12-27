@@ -11,7 +11,11 @@ import android.system.OsConstants;
 import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
+import java.nio.channels.GatheringByteChannel;
+import java.nio.channels.WritableByteChannel;
 import java.util.Scanner;
 
 public final class IO {
@@ -59,6 +63,32 @@ public final class IO {
         writeFully(fd, ByteBuffer.wrap(buffer, offset, len));
     }
 
+    /**
+     * Write the whole buffer to a <b>blocking</b> channel.
+     */
+    public static void writeFully(WritableByteChannel channel, ByteBuffer from) throws IOException {
+        while (from.hasRemaining()) {
+            checkProgress(channel.write(from));
+        }
+    }
+
+    /**
+     * Write the two buffers to a <b>blocking</b> channel, using gathering writes.
+     */
+    public static void writeFully(GatheringByteChannel channel, ByteBuffer first, ByteBuffer second) throws IOException {
+        ByteBuffer[] buffers = {first, second};
+        while (first.hasRemaining() || second.hasRemaining()) {
+            checkProgress(channel.write(buffers));
+        }
+    }
+
+    private static void checkProgress(long written) throws SocketTimeoutException {
+        if (written == 0) {
+            // A blocking channel only returns 0 if the underlying write() failed with EAGAIN, i.e. if SO_SNDTIMEO expired
+            throw new SocketTimeoutException("Send timeout");
+        }
+    }
+
     public static String toString(InputStream inputStream) {
         StringBuilder builder = new StringBuilder();
         Scanner scanner = new Scanner(inputStream);
@@ -69,8 +99,22 @@ public final class IO {
     }
 
     public static boolean isBrokenPipe(IOException e) {
+        if (e instanceof ClosedChannelException) {
+            // Includes AsynchronousCloseException and ClosedByInterruptException
+            return true;
+        }
+
         Throwable cause = e.getCause();
-        return cause instanceof ErrnoException && ((ErrnoException) cause).errno == OsConstants.EPIPE;
+        if (cause instanceof ErrnoException) {
+            int errno = ((ErrnoException) cause).errno;
+            if (errno == OsConstants.EPIPE || errno == OsConstants.ECONNRESET) {
+                return true;
+            }
+        }
+
+        // The exceptions thrown by SocketChannel do not expose the errno
+        String message = e.getMessage();
+        return message != null && (message.contains("Broken pipe") || message.contains("Connection reset") || message.contains("Socket closed"));
     }
 
     public static boolean isBrokenPipe(Exception e) {
@@ -78,6 +122,9 @@ public final class IO {
     }
 
     public static boolean isEAgain(IOException e) {
+        if (e instanceof SocketTimeoutException) {
+            return true;
+        }
         Throwable cause = e.getCause();
         return cause instanceof ErrnoException && ((ErrnoException) cause).errno == OsConstants.EAGAIN;
     }

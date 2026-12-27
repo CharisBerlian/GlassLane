@@ -1,0 +1,22 @@
+Third-party software in this package. The license texts are in the "licenses"
+folder, and in LICENSE.txt for scrcpy.
+
+scrcpy (modified)       Apache License 2.0
+    https://github.com/Genymobile/scrcpy
+    Changes: https://github.com/CharisBerlian/GlassLane
+FFmpeg                  GNU LGPL 2.1 or later (av*.dll, sw*.dll)
+    https://ffmpeg.org
+libusb                  GNU LGPL 2.1 or later (libusb-1.0.dll)
+    https://github.com/libusb/libusb
+dav1d                   BSD 2-Clause
+    https://code.videolan.org/videolan/dav1d
+SDL                     zlib License
+    https://github.com/libsdl-org/SDL
+Android platform-tools  see platform-tools-NOTICE.txt (adb.exe, AdbWin*.dll)
+    https://developer.android.com/tools/releases/platform-tools
+.NET                    MIT License (included in GlassLane.exe)
+    https://github.com/dotnet
+
+FFmpeg and libusb are separate DLL files, so you may replace them with your own
+builds. The exact versions, the source downloads and the build options are in
+the app/deps folder of the source code of this release.

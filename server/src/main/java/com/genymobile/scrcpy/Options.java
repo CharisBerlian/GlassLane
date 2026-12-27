@@ -3,6 +3,7 @@ package com.genymobile.scrcpy;
 import com.genymobile.scrcpy.audio.AudioCodec;
 import com.genymobile.scrcpy.audio.AudioSource;
 import com.genymobile.scrcpy.device.Device;
+import com.genymobile.scrcpy.device.UdpPriority;
 import com.genymobile.scrcpy.model.CodecOption;
 import com.genymobile.scrcpy.model.NewDisplay;
 import com.genymobile.scrcpy.model.Orientation;
@@ -15,8 +16,10 @@ import com.genymobile.scrcpy.video.VideoSource;
 import com.genymobile.scrcpy.wrappers.WindowManager;
 
 import android.graphics.Rect;
+import android.os.Build;
 import android.util.Pair;
 
+import java.math.BigInteger;
 import java.util.List;
 import java.util.Locale;
 
@@ -34,10 +37,19 @@ public class Options {
     private AudioSource audioSource = AudioSource.OUTPUT;
     private boolean audioDup;
     private int videoBitRate = 8000000;
+    private boolean limitVideoBitRate;
     private int audioBitRate = 128000;
     private float maxFps;
     private float angle;
     private boolean tunnelForward;
+    private int directTcpPort; // disabled by default
+    private boolean hasDirectAuthToken;
+    private long directAuthToken;
+    private boolean directUdp;
+    private byte[] directUdpKey; // secret
+    private UdpPriority directUdpPriority = UdpPriority.HIGH;
+    private boolean directUdpResend;
+    private boolean unlinkSelf = true;
     private Rect crop;
     private boolean control = true;
     private int displayId;
@@ -137,6 +149,10 @@ public class Options {
         return videoBitRate;
     }
 
+    public boolean getLimitVideoBitRate() {
+        return limitVideoBitRate;
+    }
+
     public int getAudioBitRate() {
         return audioBitRate;
     }
@@ -151,6 +167,38 @@ public class Options {
 
     public boolean isTunnelForward() {
         return tunnelForward;
+    }
+
+    public int getDirectTcpPort() {
+        return directTcpPort;
+    }
+
+    public boolean hasDirectAuthToken() {
+        return hasDirectAuthToken;
+    }
+
+    public long getDirectAuthToken() {
+        return directAuthToken;
+    }
+
+    public boolean isDirectUdp() {
+        return directUdp;
+    }
+
+    public byte[] getDirectUdpKey() {
+        return directUdpKey;
+    }
+
+    public UdpPriority getDirectUdpPriority() {
+        return directUdpPriority;
+    }
+
+    public boolean getDirectUdpResend() {
+        return directUdpResend;
+    }
+
+    public boolean getUnlinkSelf() {
+        return unlinkSelf;
     }
 
     public Rect getCrop() {
@@ -412,6 +460,9 @@ public class Options {
                 case "video_bit_rate":
                     options.videoBitRate = Integer.parseInt(value);
                     break;
+                case "limit_video_bit_rate":
+                    options.limitVideoBitRate = Boolean.parseBoolean(value);
+                    break;
                 case "audio_bit_rate":
                     options.audioBitRate = Integer.parseInt(value);
                     break;
@@ -423,6 +474,36 @@ public class Options {
                     break;
                 case "tunnel_forward":
                     options.tunnelForward = Boolean.parseBoolean(value);
+                    break;
+                case "direct_auth_token":
+                    options.directAuthToken = parseDirectAuthToken(value);
+                    options.hasDirectAuthToken = true;
+                    break;
+                case "direct_udp":
+                    options.directUdp = Boolean.parseBoolean(value);
+                    break;
+                case "direct_udp_key":
+                    options.directUdpKey = parseDirectUdpKey(value);
+                    break;
+                case "direct_udp_resend":
+                    options.directUdpResend = Boolean.parseBoolean(value);
+                    break;
+                case "direct_udp_priority":
+                    UdpPriority directUdpPriority = UdpPriority.findByName(value);
+                    if (directUdpPriority == null) {
+                        throw new IllegalArgumentException("Direct UDP priority " + value + " not supported");
+                    }
+                    options.directUdpPriority = directUdpPriority;
+                    break;
+                case "unlink_self":
+                    options.unlinkSelf = Boolean.parseBoolean(value);
+                    break;
+                case "direct_tcp_port":
+                    int directTcpPort = Integer.parseInt(value);
+                    if (directTcpPort < 0 || directTcpPort > 65535) {
+                        throw new IllegalArgumentException("direct_tcp_port (" + directTcpPort + ") must be between 0 and 65535");
+                    }
+                    options.directTcpPort = directTcpPort;
                     break;
                 case "crop":
                     if (!value.isEmpty()) {
@@ -599,6 +680,27 @@ public class Options {
         }
 
         return options;
+    }
+
+    private static long parseDirectAuthToken(String value) {
+        if (!value.matches("[0-9a-fA-F]{1,16}")) {
+            throw new IllegalArgumentException("Invalid direct authentication token");
+        }
+        if (Build.VERSION.SDK_INT >= AndroidVersions.API_26_ANDROID_8_0) {
+            return Long.parseUnsignedLong(value, 16);
+        }
+        return new BigInteger(value, 16).longValue();
+    }
+
+    private static byte[] parseDirectUdpKey(String value) {
+        if (!value.matches("[0-9a-fA-F]{32}")) {
+            throw new IllegalArgumentException("Invalid direct UDP key");
+        }
+        byte[] key = new byte[16];
+        for (int i = 0; i < key.length; ++i) {
+            key[i] = (byte) Integer.parseInt(value.substring(2 * i, 2 * i + 2), 16);
+        }
+        return key;
     }
 
     private static Rect parseCrop(String crop) {

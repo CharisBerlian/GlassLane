@@ -9,10 +9,12 @@
   typedef int socklen_t;
 #else
 # include <arpa/inet.h>
+# include <errno.h>
 # include <fcntl.h>
 # include <netinet/in.h>
 # include <netinet/tcp.h>
 # include <unistd.h>
+# include <sys/select.h>
 # include <sys/socket.h>
 # include <sys/types.h>
 # define SOCKET_ERROR -1
@@ -117,12 +119,12 @@ net_perror(const char *s) {
 #endif
 }
 
-sc_socket
-net_socket(void) {
+static sc_socket
+create_socket(int type) {
 #ifdef HAVE_SOCK_CLOEXEC
-    sc_raw_socket raw_sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sc_raw_socket raw_sock = socket(AF_INET, type | SOCK_CLOEXEC, 0);
 #else
-    sc_raw_socket raw_sock = socket(AF_INET, SOCK_STREAM, 0);
+    sc_raw_socket raw_sock = socket(AF_INET, type, 0);
     if (raw_sock != SC_RAW_SOCKET_NONE && !set_cloexec_flag(raw_sock)) {
         sc_raw_socket_close(raw_sock);
         return SC_SOCKET_NONE;
@@ -134,6 +136,16 @@ net_socket(void) {
         net_perror("socket");
     }
     return sock;
+}
+
+sc_socket
+net_socket(void) {
+    return create_socket(SOCK_STREAM);
+}
+
+sc_socket
+net_udp_socket(void) {
+    return create_socket(SOCK_DGRAM);
 }
 
 bool
@@ -215,6 +227,86 @@ net_recv_all(sc_socket socket, void *buf, size_t len) {
     return recv(raw_sock, buf, len, MSG_WAITALL);
 }
 
+// SC_RAW_SOCKET_NONE sockets are ignored
+static bool
+select_read2(sc_raw_socket s1, sc_raw_socket s2, int timeout_ms,
+             bool *s1_ready, bool *s2_ready) {
+    assert(timeout_ms >= 0);
+
+    *s1_ready = false;
+    *s2_ready = false;
+
+    fd_set fds;
+    FD_ZERO(&fds);
+
+#ifdef _WIN32
+    // On Windows, an fd_set is an array of handles, their values are not
+    // limited by FD_SETSIZE, and the first parameter of select() is ignored
+    int nfds = 0;
+#else
+    if (s1 >= FD_SETSIZE || s2 >= FD_SETSIZE) {
+        LOGE("File descriptor too big for select()");
+        return false;
+    }
+    int nfds = MAX(s1, s2) + 1;
+#endif
+
+    if (s1 != SC_RAW_SOCKET_NONE) {
+        FD_SET(s1, &fds);
+    }
+    if (s2 != SC_RAW_SOCKET_NONE) {
+        FD_SET(s2, &fds);
+    }
+
+    struct timeval tv = {
+        .tv_sec = timeout_ms / 1000,
+        .tv_usec = (timeout_ms % 1000) * 1000,
+    };
+
+    int r = select(nfds, &fds, NULL, NULL, &tv);
+    if (r == SOCKET_ERROR) {
+#ifndef _WIN32
+        if (errno == EINTR) {
+            // Handle it as a spurious wake up
+            return true;
+        }
+#endif
+        // Do not log, this is expected on interruption
+        return false;
+    }
+
+    if (r > 0) {
+        *s1_ready = s1 != SC_RAW_SOCKET_NONE && FD_ISSET(s1, &fds);
+        *s2_ready = s2 != SC_RAW_SOCKET_NONE && FD_ISSET(s2, &fds);
+    }
+
+    return true;
+}
+
+bool
+net_select_read2(sc_socket s1, sc_socket s2, int timeout_ms, bool *s1_ready,
+                 bool *s2_ready) {
+    return select_read2(unwrap(s1), unwrap(s2), timeout_ms, s1_ready, s2_ready);
+}
+
+ssize_t
+net_recv_timeout(sc_socket socket, void *buf, size_t len, int timeout_ms) {
+    bool ready;
+    bool unused;
+    bool ok = select_read2(unwrap(socket), SC_RAW_SOCKET_NONE, timeout_ms,
+                           &ready, &unused);
+    if (!ok) {
+        return -1;
+    }
+
+    if (!ready) {
+        // timeout
+        return 0;
+    }
+
+    return net_recv(socket, buf, len);
+}
+
 ssize_t
 net_send(sc_socket socket, const void *buf, size_t len) {
     sc_raw_socket raw_sock = unwrap(socket);
@@ -277,6 +369,21 @@ net_set_tcp_nodelay(sc_socket socket, bool tcp_nodelay) {
                          (const void *) &value, sizeof(value));
     if (ret == -1) {
         net_perror("setsockopt(TCP_NODELAY)");
+        return false;
+    }
+
+    assert(ret == 0);
+    return true;
+}
+
+bool
+net_set_recv_buf(sc_socket socket, int size) {
+    sc_raw_socket raw_sock = unwrap(socket);
+
+    int ret = setsockopt(raw_sock, SOL_SOCKET, SO_RCVBUF,
+                         (const void *) &size, sizeof(size));
+    if (ret == -1) {
+        net_perror("setsockopt(SO_RCVBUF)");
         return false;
     }
 

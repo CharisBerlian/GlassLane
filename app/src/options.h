@@ -262,6 +262,13 @@ struct sc_port_range {
 
 #define SC_WINDOW_POSITION_UNDEFINED (-0x8000)
 
+// Priority of the UDP video stream over the other traffic of the device
+enum sc_direct_udp_priority {
+    SC_DIRECT_UDP_PRIORITY_HIGH,
+    SC_DIRECT_UDP_PRIORITY_NORMAL,
+    SC_DIRECT_UDP_PRIORITY_LOW,
+};
+
 struct scrcpy_options {
     const char *serial;
     const char *crop;
@@ -297,6 +304,7 @@ struct scrcpy_options {
     uint8_t min_size_alignment;
     uint16_t max_size;
     uint32_t video_bit_rate;
+    bool limit_video_bit_rate;
     uint32_t audio_bit_rate;
     const char *max_fps; // float to be parsed by the server
     const char *angle; // float to be parsed by the server
@@ -337,6 +345,11 @@ struct scrcpy_options {
     bool mipmaps;
     bool stay_awake;
     bool force_adb_forward;
+    bool direct_tcp;
+    bool direct_udp; // implies direct_tcp
+    enum sc_direct_udp_priority direct_udp_priority;
+    bool direct_udp_resend;
+    bool print_udp_stats;
     bool disable_screensaver;
     bool forward_key_repeat;
     bool legacy_paste;

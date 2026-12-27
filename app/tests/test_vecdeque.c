@@ -225,6 +225,36 @@ static void test_vecdeque_remove_last(void) {
     sc_vecdeque_destroy(&vdq);
 }
 
+static void test_vecdeque_lastref(void) {
+    struct SC_VECDEQUE(int) vdq = SC_VECDEQUE_INITIALIZER;
+
+    // Push and pop many items to make the ring-buffer wrap around
+    for (int i = 0; i < 100; ++i) {
+        bool ok = sc_vecdeque_push(&vdq, i);
+        assert(ok);
+        assert(*sc_vecdeque_lastref(&vdq) == i);
+
+        if (i >= 5) {
+            int v = sc_vecdeque_pop(&vdq);
+            assert(v == i - 5);
+            assert(*sc_vecdeque_lastref(&vdq) == i);
+        }
+    }
+
+    // Replace the last item in place
+    size_t size = sc_vecdeque_size(&vdq);
+    *sc_vecdeque_lastref(&vdq) = 1234;
+    assert(sc_vecdeque_size(&vdq) == size);
+
+    int last = 0;
+    while (!sc_vecdeque_is_empty(&vdq)) {
+        last = sc_vecdeque_pop(&vdq);
+    }
+    assert(last == 1234);
+
+    sc_vecdeque_destroy(&vdq);
+}
+
 int main(int argc, char *argv[]) {
     (void) argc;
     (void) argv;
@@ -234,6 +264,7 @@ int main(int argc, char *argv[]) {
     test_vecdeque_grow();
     test_vecdeque_push_uninitialized();
     test_vecdeque_remove_last();
+    test_vecdeque_lastref();
 
     return 0;
 }

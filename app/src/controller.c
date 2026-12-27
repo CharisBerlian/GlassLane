@@ -92,6 +92,47 @@ sc_controller_destroy(struct sc_controller *controller) {
     sc_receiver_destroy(&controller->receiver);
 }
 
+/**
+ * Try to replace the last queued message by msg
+ *
+ * If the controller thread is late, there is no need to send intermediate
+ * positions: if the last queued message is a similar MOVE event, overwrite it.
+ *
+ * Only the last message is considered, so that the events order is preserved.
+ *
+ * Must be called with the mutex locked.
+ */
+static bool
+sc_controller_coalesce_move(struct sc_controller *controller,
+                            const struct sc_control_msg *msg) {
+    if (msg->type != SC_CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT
+            || sc_vecdeque_is_empty(&controller->queue)) {
+        return false;
+    }
+
+    enum android_motionevent_action action = msg->inject_touch_event.action;
+    if (action != AMOTION_EVENT_ACTION_MOVE
+            && action != AMOTION_EVENT_ACTION_HOVER_MOVE) {
+        return false;
+    }
+
+    struct sc_control_msg *last = sc_vecdeque_lastref(&controller->queue);
+    if (last->type != SC_CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT
+            || last->inject_touch_event.action != action
+            || last->inject_touch_event.pointer_id
+                != msg->inject_touch_event.pointer_id
+            || last->inject_touch_event.action_button
+                != msg->inject_touch_event.action_button
+            || last->inject_touch_event.buttons
+                != msg->inject_touch_event.buttons) {
+        return false;
+    }
+
+    // Touch events do not own any memory, so there is nothing to destroy
+    *last = *msg;
+    return true;
+}
+
 bool
 sc_controller_push_msg(struct sc_controller *controller,
                        const struct sc_control_msg *msg) {
@@ -101,6 +142,12 @@ sc_controller_push_msg(struct sc_controller *controller,
     bool pushed = false;
 
     sc_mutex_lock(&controller->mutex);
+    if (sc_controller_coalesce_move(controller, msg)) {
+        // The queue was not empty, so the controller thread needs no signal
+        sc_mutex_unlock(&controller->mutex);
+        return true;
+    }
+
     size_t size = sc_vecdeque_size(&controller->queue);
     if (size < SC_CONTROL_MSG_QUEUE_LIMIT) {
         bool was_empty = sc_vecdeque_is_empty(&controller->queue);
@@ -123,6 +170,15 @@ sc_controller_push_msg(struct sc_controller *controller,
     sc_mutex_unlock(&controller->mutex);
 
     return pushed;
+}
+
+bool
+sc_controller_request_sync_frame(struct sc_controller *controller) {
+    struct sc_control_msg msg = {
+        .type = SC_CONTROL_MSG_TYPE_REQUEST_SYNC_FRAME,
+    };
+
+    return sc_controller_push_msg(controller, &msg);
 }
 
 void

@@ -92,20 +92,38 @@ public final class Server {
         }
 
         int scid = options.getScid();
-        boolean tunnelForward = options.isTunnelForward();
         boolean control = options.getControl();
         boolean video = options.getVideo();
         boolean audio = options.getAudio();
-        boolean sendDummyByte = options.getSendDummyByte();
-
-        Workarounds.apply();
+        boolean udp = options.isDirectUdp() && video;
 
         List<AsyncProcessor> asyncProcessors = new ArrayList<>();
 
-        DesktopConnection connection = DesktopConnection.open(scid, tunnelForward, video, audio, control, sendDummyByte);
+        DesktopConnection connection;
+        try {
+            Workarounds.apply();
+            connection = DesktopConnection.open(options);
+        } catch (IOException | RuntimeException e) {
+            if (cleanUp != null) {
+                // The clean up process might not be started, so let the cleanUp thread delete the server file
+                cleanUp.interrupt();
+                try {
+                    cleanUp.join();
+                } catch (InterruptedException ie) {
+                    // ignore
+                }
+            }
+            throw e;
+        }
+
         try {
             if (options.getSendDeviceMeta()) {
                 connection.sendDeviceMeta(Device.getDeviceName());
+            }
+
+            if (udp) {
+                connection.handshakeUdp(scid, options.getDirectAuthToken(), options.getDirectUdpKey(), options.getDirectUdpResend());
+                connection.monitorVideoDisconnect(() -> Looper.getMainLooper().quitSafely());
             }
 
             Controller controller = null;
@@ -126,7 +144,8 @@ public final class Server {
                     audioCapture = new AudioPlaybackCapture(options.getAudioDup());
                 }
 
-                Streamer audioStreamer = new Streamer(connection.getAudioFd(), audioCodec, options.getSendStreamMeta(), options.getSendFrameMeta());
+                Streamer audioStreamer = new Streamer(connection.getAudioWriter(), audioCodec, options.getSendStreamMeta(),
+                        options.getSendFrameMeta());
                 AsyncProcessor audioRecorder;
                 if (audioCodec == AudioCodec.RAW) {
                     audioRecorder = new AudioRawRecorder(audioCapture, audioStreamer);
@@ -137,8 +156,8 @@ public final class Server {
             }
 
             if (video) {
-                Streamer videoStreamer = new Streamer(connection.getVideoFd(), options.getVideoCodec(), options.getSendStreamMeta(),
-                        options.getSendFrameMeta());
+                Streamer videoStreamer = new Streamer(connection.getVideoWriter(), options.getVideoCodec(), options.getSendStreamMeta(),
+                        options.getSendFrameMeta(), connection.getUdpVideoWriter());
                 SurfaceCapture surfaceCapture;
                 if (options.getVideoSource() == VideoSource.DISPLAY) {
                     NewDisplay newDisplay = options.getNewDisplay();
@@ -244,7 +263,7 @@ public final class Server {
         Ln.i("Device: [" + Build.MANUFACTURER + "] " + Build.BRAND + " " + Build.MODEL + " (Android " + Build.VERSION.RELEASE + ")");
 
         if (options.getList()) {
-            if (options.getCleanup()) {
+            if (options.getCleanup() && options.getUnlinkSelf()) {
                 CleanUp.unlinkSelf();
             }
 

@@ -405,6 +405,7 @@ scrcpy(struct scrcpy_options *options) {
         .min_size_alignment = options->min_size_alignment,
         .max_size = options->max_size,
         .video_bit_rate = options->video_bit_rate,
+        .limit_video_bit_rate = options->limit_video_bit_rate,
         .audio_bit_rate = options->audio_bit_rate,
         .max_fps = options->max_fps,
         .angle = options->angle,
@@ -430,6 +431,10 @@ scrcpy(struct scrcpy_options *options) {
         .camera_ar = options->camera_ar,
         .camera_fps = options->camera_fps,
         .force_adb_forward = options->force_adb_forward,
+        .direct_tcp = options->direct_tcp,
+        .direct_udp = options->direct_udp,
+        .direct_udp_priority = options->direct_udp_priority,
+        .direct_udp_resend = options->direct_udp_resend,
         .power_off_on_close = options->power_off_on_close,
         .clipboard_autosync = options->clipboard_autosync,
         .downsize_on_error = options->downsize_on_error,
@@ -949,6 +954,14 @@ aoa_complete:
     // receive the stream(s). Start the demuxer(s).
 
     if (options->video) {
+        if (s->server.video_udp_socket != SC_SOCKET_NONE) {
+            // The controller (if any) is used to request key frames on loss
+            sc_demuxer_set_udp(&s->video_demuxer, s->server.video_udp_socket,
+                               s->server.direct_udp_key, controller,
+                               options->direct_udp_resend,
+                               options->print_udp_stats);
+        }
+
         if (!sc_demuxer_start(&s->video_demuxer)) {
             goto end;
         }

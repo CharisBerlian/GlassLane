@@ -341,6 +341,59 @@ sc_adb_push(struct sc_intr *intr, const char *serial, const char *local,
 }
 
 bool
+sc_adb_get_file_size(struct sc_intr *intr, const char *serial,
+                     const char *remote, uint64_t *size, unsigned flags) {
+    assert(serial);
+    const char *const argv[] =
+        SC_ADB_COMMAND("-s", serial, "shell", "stat", "-c", "%s", remote);
+
+    sc_pipe pout;
+    sc_pid pid = sc_adb_execute_p(argv, flags, &pout);
+    if (pid == SC_PROCESS_NONE) {
+        LOGD("Could not execute \"stat\"");
+        return false;
+    }
+
+    char buf[128];
+    ssize_t r = sc_pipe_read_all_intr(intr, pid, pout, buf, sizeof(buf) - 1);
+    sc_pipe_close(pout);
+
+    bool ok = process_check_success_intr(intr, pid, "stat", flags);
+    if (!ok || r <= 0) {
+        return false;
+    }
+
+    assert((size_t) r < sizeof(buf));
+    buf[r] = '\0';
+
+    // On old Android versions, "adb shell" does not report the exit code, so
+    // the output may be an error message
+    if (buf[0] < '0' || buf[0] > '9') {
+        return false;
+    }
+
+    char *endptr;
+    unsigned long long value = strtoull(buf, &endptr, 10);
+    if (*endptr != '\0' && *endptr != '\r' && *endptr != '\n') {
+        return false;
+    }
+
+    *size = value;
+    return true;
+}
+
+bool
+sc_adb_remove(struct sc_intr *intr, const char *serial, const char *pattern,
+              unsigned flags) {
+    assert(serial);
+    const char *const argv[] =
+        SC_ADB_COMMAND("-s", serial, "shell", "rm", "-f", pattern);
+
+    sc_pid pid = sc_adb_execute(argv, flags);
+    return process_check_success_intr(intr, pid, "adb shell rm", flags);
+}
+
+bool
 sc_adb_install(struct sc_intr *intr, const char *serial, const char *local,
                unsigned flags) {
     assert(serial);

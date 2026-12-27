@@ -14,22 +14,68 @@ import java.util.Arrays;
 
 public final class Streamer {
 
-    private static final long PACKET_FLAG_SESSION = 1L << 63;
-    private static final long PACKET_FLAG_CONFIG = 1L << 62;
-    private static final long PACKET_FLAG_KEY_FRAME = 1L << 61;
+    static final long PACKET_FLAG_SESSION = 1L << 63;
+    static final long PACKET_FLAG_CONFIG = 1L << 62;
+    static final long PACKET_FLAG_KEY_FRAME = 1L << 61;
 
-    private final FileDescriptor fd;
+    public static final int FRAME_HEADER_SIZE = 12;
+
+    private final StreamWriter writer;
+    private final UdpVideoWriter udpWriter;
+    private boolean sessionStarted;
     private final Codec codec;
     private final boolean sendStreamMeta;
     private final boolean sendFrameMeta;
 
-    private final ByteBuffer headerBuffer = ByteBuffer.allocate(12);
+    private final ByteBuffer headerBuffer = ByteBuffer.allocateDirect(FRAME_HEADER_SIZE);
 
-    public Streamer(FileDescriptor fd, Codec codec, boolean sendCodecMeta, boolean sendFrameMeta) {
-        this.fd = fd;
+    public Streamer(StreamWriter writer, Codec codec, boolean sendCodecMeta, boolean sendFrameMeta) {
+        this(writer, codec, sendCodecMeta, sendFrameMeta, null);
+    }
+
+    public Streamer(StreamWriter writer, Codec codec, boolean sendCodecMeta, boolean sendFrameMeta, UdpVideoWriter udpWriter) {
+        this.udpWriter = udpWriter;
+        this.writer = writer;
         this.codec = codec;
         this.sendStreamMeta = sendCodecMeta;
         this.sendFrameMeta = sendFrameMeta;
+    }
+
+    public Streamer(FileDescriptor fd, Codec codec, boolean sendCodecMeta, boolean sendFrameMeta) {
+        this(new StreamWriter() {
+            @Override
+            public void writeFully(ByteBuffer buffer) throws IOException {
+                IO.writeFully(fd, buffer);
+            }
+
+            @Override
+            public void writeFully(byte[] buffer, int offset, int len) throws IOException {
+                IO.writeFully(fd, buffer, offset, len);
+            }
+
+            @Override
+            public void writeFully(ByteBuffer first, ByteBuffer second) throws IOException {
+                IO.writeFully(fd, first);
+                IO.writeFully(fd, second);
+            }
+
+            @Override
+            public boolean isDirectTcp() {
+                return false;
+            }
+        }, codec, sendCodecMeta, sendFrameMeta);
+    }
+
+    public StreamWriter getWriter() {
+        return writer;
+    }
+
+    public UdpVideoWriter getUdpVideoWriter() {
+        return udpWriter;
+    }
+
+    public boolean isSendFrameMeta() {
+        return sendFrameMeta;
     }
 
     public Codec getCodec() {
@@ -41,7 +87,7 @@ public final class Streamer {
             ByteBuffer buffer = ByteBuffer.allocate(4);
             buffer.putInt(codec.getId());
             buffer.flip();
-            IO.writeFully(fd, buffer);
+            writer.writeFully(buffer);
         }
     }
 
@@ -50,7 +96,7 @@ public final class Streamer {
             ByteBuffer buffer = ByteBuffer.allocate(4);
             buffer.putInt(codec.getId());
             buffer.flip();
-            IO.writeFully(fd, buffer);
+            writer.writeFully(buffer);
         }
     }
 
@@ -62,7 +108,7 @@ public final class Streamer {
         if (error) {
             code[3] = 1;
         }
-        IO.writeFully(fd, code, 0, code.length);
+        writer.writeFully(code, 0, code.length);
     }
 
     public void writePacket(ByteBuffer buffer, long pts, boolean config, boolean keyFrame) throws IOException {
@@ -74,11 +120,16 @@ public final class Streamer {
             }
         }
 
-        if (sendFrameMeta) {
-            writeFrameMeta(fd, buffer.remaining(), pts, config, keyFrame);
+        if (udpWriter != null) {
+            udpWriter.writePacket(buffer, pts, config, keyFrame);
+        } else if (sendFrameMeta) {
+            headerBuffer.clear();
+            fillFrameMeta(headerBuffer, buffer.remaining(), pts, config, keyFrame);
+            headerBuffer.flip();
+            writer.writeFully(headerBuffer, buffer);
+        } else {
+            writer.writeFully(buffer);
         }
-
-        IO.writeFully(fd, buffer);
     }
 
     public void writePacket(ByteBuffer codecBuffer, MediaCodec.BufferInfo bufferInfo) throws IOException {
@@ -100,13 +151,20 @@ public final class Streamer {
             headerBuffer.putInt(width);
             headerBuffer.putInt(height);
             headerBuffer.flip();
-            IO.writeFully(fd, headerBuffer);
+            if (udpWriter != null && sessionStarted) {
+                udpWriter.writeSessionMeta(headerBuffer);
+            } else {
+                if (udpWriter != null) {
+                    udpWriter.setInitialSessionMeta(headerBuffer);
+                    headerBuffer.rewind();
+                }
+                writer.writeFully(headerBuffer);
+                sessionStarted = true;
+            }
         }
     }
 
-    private void writeFrameMeta(FileDescriptor fd, int packetSize, long pts, boolean config, boolean keyFrame) throws IOException {
-        headerBuffer.clear();
-
+    public static void fillFrameMeta(ByteBuffer headerBuffer, int packetSize, long pts, boolean config, boolean keyFrame) {
         long ptsAndFlags;
         if (config) {
             ptsAndFlags = PACKET_FLAG_CONFIG; // non-media data packet
@@ -117,10 +175,11 @@ public final class Streamer {
             }
         }
 
+        ByteOrder order = headerBuffer.order();
+        headerBuffer.order(ByteOrder.BIG_ENDIAN);
         headerBuffer.putLong(ptsAndFlags);
         headerBuffer.putInt(packetSize);
-        headerBuffer.flip();
-        IO.writeFully(fd, headerBuffer);
+        headerBuffer.order(order);
     }
 
     private static void fixOpusConfigPacket(ByteBuffer buffer) throws IOException {

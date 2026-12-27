@@ -8,20 +8,42 @@
 #include <sys/types.h>
 
 #include "adb/adb.h"
+#include "util/binary.h"
 #include "util/env.h"
 #include "util/file.h"
 #include "util/log.h"
 #include "util/net_intr.h"
 #include "util/process.h"
+#include "util/secure_rand.h"
 #include "util/str.h"
 
 #define SC_SERVER_FILENAME "scrcpy-server"
 
 #define SC_SERVER_PATH_DEFAULT PREFIX "/share/scrcpy/" SC_SERVER_FILENAME
 #define SC_DEVICE_SERVER_PATH "/data/local/tmp/scrcpy-server.jar"
+#define SC_DEVICE_CACHED_SERVER_PREFIX "/data/local/tmp/scrcpy-server-"
+#define SC_DEVICE_CACHED_SERVER_SUFFIX ".jar"
 
 #define SC_ADB_PORT_DEFAULT 5555
 #define SC_SOCKET_NAME_PREFIX "scrcpy_"
+
+// Sent by the client on every direct TCP socket: magic (4) + token (8)
+#define SC_DIRECT_TCP_MAGIC UINT32_C(0x53434454) // "SCDT" in ASCII
+#define SC_DIRECT_TCP_AUTH_SIZE 12
+
+// UDP handshake messages: magic (4) + token (8) + scid (4) + tag (16)
+#define SC_DIRECT_UDP_HELLO_MAGIC UINT32_C(0x53435544) // "SCUD" in ASCII
+#define SC_DIRECT_UDP_ACK_MAGIC UINT32_C(0x53435541) // "SCUA" in ASCII
+#define SC_DIRECT_UDP_HANDSHAKE_CONTENT_SIZE 16
+#define SC_DIRECT_UDP_HANDSHAKE_SIZE \
+    (SC_DIRECT_UDP_HANDSHAKE_CONTENT_SIZE + SC_UDP_AUTH_TAG_SIZE)
+#define SC_DIRECT_UDP_VIDEO_MAGIC UINT32_C(0x53435556) // "SCUV" in ASCII
+
+#define SC_DIRECT_TCP_VIDEO_RECV_BUF (512 * 1024)
+#define SC_DIRECT_UDP_VIDEO_RECV_BUF (1024 * 1024)
+
+// Stop trying to connect directly to the device after this delay
+#define SC_DIRECT_TCP_CONNECT_TIMEOUT SC_TICK_FROM_SEC(15)
 
 static char *
 get_server_path(void) {
@@ -53,8 +75,114 @@ get_server_path(void) {
     return server_path;
 }
 
+static FILE *
+open_binary_file(const char *path) {
+#ifdef _WIN32
+    wchar_t *wide_path = sc_str_to_wchars(path);
+    if (!wide_path) {
+        LOG_OOM();
+        return NULL;
+    }
+
+    FILE *file = _wfopen(wide_path, L"rb");
+    free(wide_path);
+    return file;
+#else
+    return fopen(path, "rb");
+#endif
+}
+
+/**
+ * Compute the 64-bit FNV-1a hash and the size of a local file
+ */
 static bool
-push_server(struct sc_intr *intr, const char *serial) {
+hash_file(const char *path, uint64_t *out_hash, uint64_t *out_size) {
+    FILE *file = open_binary_file(path);
+    if (!file) {
+        LOGW("Could not open '%s'", path);
+        return false;
+    }
+
+    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+    uint64_t size = 0;
+
+    uint8_t buf[4096];
+    size_t r;
+    while ((r = fread(buf, 1, sizeof(buf), file)) > 0) {
+        for (size_t i = 0; i < r; ++i) {
+            hash ^= buf[i];
+            hash *= UINT64_C(0x100000001b3);
+        }
+        size += r;
+    }
+
+    bool ok = !ferror(file);
+    fclose(file);
+
+    if (!ok) {
+        LOGW("Could not read '%s'", path);
+        return false;
+    }
+
+    *out_hash = hash;
+    *out_size = size;
+    return true;
+}
+
+/**
+ * Make the server available on the device at a path which depends on its
+ * content, so that it is pushed only once.
+ *
+ * On success, initialize server->device_server_path and
+ * server->use_cached_server.
+ */
+static bool
+push_cached_server(struct sc_server *server, const char *local_path) {
+    struct sc_intr *intr = &server->intr;
+    const char *serial = server->serial;
+
+    uint64_t hash;
+    uint64_t size;
+    if (!hash_file(local_path, &hash, &size)) {
+        return false;
+    }
+
+    char *remote_path;
+    int r = asprintf(&remote_path,
+                     SC_DEVICE_CACHED_SERVER_PREFIX "%08" PRIx32 "%08" PRIx32
+                     SC_DEVICE_CACHED_SERVER_SUFFIX,
+                     (uint32_t) (hash >> 32), (uint32_t) hash);
+    if (r == -1) {
+        LOG_OOM();
+        return false;
+    }
+
+    // Also compare the size, to detect a previous push which was interrupted
+    uint64_t remote_size;
+    bool ok = sc_adb_get_file_size(intr, serial, remote_path, &remote_size,
+                                   SC_ADB_SILENT);
+    if (ok && remote_size == size) {
+        LOGI("Using cached server: %s", remote_path);
+    } else {
+        // Remove the old versions (best effort)
+        sc_adb_remove(intr, serial,
+                      SC_DEVICE_CACHED_SERVER_PREFIX "*"
+                      SC_DEVICE_CACHED_SERVER_SUFFIX, SC_ADB_SILENT);
+
+        ok = sc_adb_push(intr, serial, local_path, remote_path, 0);
+        if (!ok) {
+            free(remote_path);
+            return false;
+        }
+    }
+
+    server->device_server_path = remote_path;
+    server->use_cached_server = true;
+    return true;
+}
+
+static bool
+push_server(struct sc_server *server) {
     char *server_path = get_server_path();
     if (!server_path) {
         return false;
@@ -64,7 +192,14 @@ push_server(struct sc_intr *intr, const char *serial) {
         free(server_path);
         return false;
     }
-    bool ok = sc_adb_push(intr, serial, server_path, SC_DEVICE_SERVER_PATH, 0);
+
+    bool ok = push_cached_server(server, server_path);
+    if (!ok && !sc_intr_is_interrupted(&server->intr)) {
+        LOGW("Could not use a cached server, pushing it to the default path");
+        ok = sc_adb_push(&server->intr, server->serial, server_path,
+                         SC_DEVICE_SERVER_PATH, 0);
+    }
+
     free(server_path);
     return ok;
 }
@@ -213,20 +348,30 @@ execute_server(struct sc_server *server,
     const char *serial = server->serial;
     assert(serial);
 
+    char *classpath;
+    int r = asprintf(&classpath, "CLASSPATH=%s",
+                     server->device_server_path ? server->device_server_path
+                                                : SC_DEVICE_SERVER_PATH);
+    if (r == -1) {
+        LOG_OOM();
+        return SC_PROCESS_NONE;
+    }
+
     const char *cmd[128];
     unsigned count = 0;
     cmd[count++] = sc_adb_get_executable();
     cmd[count++] = "-s";
     cmd[count++] = serial;
     cmd[count++] = "shell";
-    cmd[count++] = "CLASSPATH=" SC_DEVICE_SERVER_PATH;
+    cmd[count++] = classpath;
     cmd[count++] = "app_process";
 
 #ifdef SERVER_DEBUGGER
     uint16_t sdk_version = sc_adb_get_device_sdk_version(&server->intr, serial);
     if (!sdk_version) {
         LOGE("Could not determine SDK version");
-        return 0;
+        free(classpath);
+        return SC_PROCESS_NONE;
     }
 
 # define SERVER_DEBUGGER_PORT "5005"
@@ -274,6 +419,9 @@ execute_server(struct sc_server *server,
     }
     if (params->video_bit_rate) {
         ADD_PARAM("video_bit_rate=%" PRIu32, params->video_bit_rate);
+    }
+    if (params->limit_video_bit_rate) {
+        ADD_PARAM("limit_video_bit_rate=true");
     }
     if (!params->audio) {
         ADD_PARAM("audio=false");
@@ -328,8 +476,38 @@ execute_server(struct sc_server *server,
             ADD_PARAM("capture_orientation=%s%s", locked ? "@" : "", orient);
         }
     }
-    if (server->tunnel.forward) {
+    // With --list-*, the server does not open any connection
+    bool direct = params->direct_tcp && !params->list;
+    if (server->tunnel.forward || direct) {
         ADD_PARAM("tunnel_forward=true");
+    }
+    if (direct) {
+        assert(server->direct_port);
+        assert(server->direct_auth_token);
+        ADD_PARAM("direct_tcp_port=%" PRIu16, server->direct_port);
+        ADD_PARAM("direct_auth_token=%08" PRIx32 "%08" PRIx32,
+                  (uint32_t) (server->direct_auth_token >> 32),
+                  (uint32_t) server->direct_auth_token);
+        if (params->direct_udp && params->video) {
+            ADD_PARAM("direct_udp=true");
+            char key[2 * SC_UDP_AUTH_KEY_SIZE + 1];
+            for (unsigned i = 0; i < SC_UDP_AUTH_KEY_SIZE; ++i) {
+                snprintf(&key[2 * i], 3, "%02x", server->direct_udp_key[i]);
+            }
+            ADD_PARAM("direct_udp_key=%s", key);
+            if (params->direct_udp_priority != SC_DIRECT_UDP_PRIORITY_HIGH) {
+                bool low =
+                    params->direct_udp_priority == SC_DIRECT_UDP_PRIORITY_LOW;
+                ADD_PARAM("direct_udp_priority=%s", low ? "low" : "normal");
+            }
+            if (params->direct_udp_resend) {
+                ADD_PARAM("direct_udp_resend=true");
+            }
+        }
+    }
+    if (server->use_cached_server) {
+        // The server must not delete itself
+        ADD_PARAM("unlink_self=false");
     }
     if (params->crop) {
         VALIDATE_STRING(params->crop);
@@ -489,14 +667,40 @@ end:
     for (unsigned i = dyn_idx; i < count; ++i) {
         free((char *) cmd[i]);
     }
+    free(classpath);
 
     return pid;
 }
 
 static bool
-connect_and_read_byte(struct sc_intr *intr, sc_socket socket,
+connect_socket(struct sc_server *server, sc_socket socket, uint32_t host,
+               uint16_t port) {
+    struct sc_intr *intr = &server->intr;
+
+    bool ok = net_connect_intr(intr, socket, host, port);
+    if (!ok) {
+        return false;
+    }
+
+    if (server->params.direct_tcp) {
+        // The port is exposed on the network, so the client must authenticate
+        uint8_t auth[SC_DIRECT_TCP_AUTH_SIZE];
+        sc_write32be(auth, SC_DIRECT_TCP_MAGIC);
+        sc_write64be(&auth[4], server->direct_auth_token);
+
+        ssize_t w = net_send_all_intr(intr, socket, auth, sizeof(auth));
+        if (w != (ssize_t) sizeof(auth)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static bool
+connect_and_read_byte(struct sc_server *server, sc_socket socket,
                       uint32_t tunnel_host, uint16_t tunnel_port) {
-    bool ok = net_connect_intr(intr, socket, tunnel_host, tunnel_port);
+    bool ok = connect_socket(server, socket, tunnel_host, tunnel_port);
     if (!ok) {
         return false;
     }
@@ -504,7 +708,8 @@ connect_and_read_byte(struct sc_intr *intr, sc_socket socket,
     char byte;
     // the connection may succeed even if the server behind the "adb tunnel"
     // is not listening, so read one byte to detect a working connection
-    if (net_recv_intr(intr, socket, &byte, 1) != 1) {
+    // (for a direct connection, it confirms that the client is authenticated)
+    if (net_recv_intr(&server->intr, socket, &byte, 1) != 1) {
         // the server is not listening yet behind the adb tunnel
         return false;
     }
@@ -515,11 +720,22 @@ connect_and_read_byte(struct sc_intr *intr, sc_socket socket,
 static sc_socket
 connect_to_server(struct sc_server *server, unsigned attempts, sc_tick delay,
                   uint32_t host, uint16_t port) {
+    bool direct = server->params.direct_tcp;
+    // Contrary to an adb tunnel, a direct connection attempt may block for a
+    // long time if the device is not reachable, so also limit the duration
+    sc_tick direct_deadline = sc_tick_now() + SC_DIRECT_TCP_CONNECT_TIMEOUT;
+
     do {
         LOGD("Remaining connection attempts: %u", attempts);
         sc_socket socket = net_socket();
         if (socket != SC_SOCKET_NONE) {
-            bool ok = connect_and_read_byte(&server->intr, socket, host, port);
+            if (direct && server->params.video) {
+                // The first socket is the video socket. The buffer size must
+                // be set before connecting to impact the TCP window scaling.
+                net_set_recv_buf(socket, SC_DIRECT_TCP_VIDEO_RECV_BUF);
+            }
+
+            bool ok = connect_and_read_byte(server, socket, host, port);
             if (ok) {
                 // it worked!
                 return socket;
@@ -530,6 +746,10 @@ connect_to_server(struct sc_server *server, unsigned attempts, sc_tick delay,
 
         if (sc_intr_is_interrupted(&server->intr)) {
             // Stop immediately
+            break;
+        }
+
+        if (direct && sc_tick_now() >= direct_deadline) {
             break;
         }
 
@@ -580,11 +800,22 @@ sc_server_init(struct sc_server *server, const struct sc_server_params *params,
 
     server->serial = NULL;
     server->device_socket_name = NULL;
+    server->device_server_path = NULL;
+    server->use_cached_server = false;
+    server->direct_host = 0;
+    server->direct_port = 0;
+    server->direct_auth_token = 0;
     server->stopped = false;
+
+    if (server->params.direct_udp) {
+        // Only the video stream is transmitted over UDP
+        server->params.direct_tcp = true;
+    }
 
     server->video_socket = SC_SOCKET_NONE;
     server->audio_socket = SC_SOCKET_NONE;
     server->control_socket = SC_SOCKET_NONE;
+    server->video_udp_socket = SC_SOCKET_NONE;
 
     sc_adb_tunnel_init(&server->tunnel);
 
@@ -616,11 +847,169 @@ device_read_info(struct sc_intr *intr, sc_socket device_socket,
     return true;
 }
 
+/**
+ * Determine the address, the port and the secrets for a direct connection
+ */
+static bool
+sc_server_init_direct(struct sc_server *server) {
+    const struct sc_server_params *params = &server->params;
+    const char *serial = server->serial;
+    assert(serial);
+
+    if (params->tunnel_host) {
+        server->direct_host = params->tunnel_host;
+    } else {
+        // For a device connected via TCP/IP, the serial is "a.b.c.d:port"
+        size_t len = strspn(serial, "0123456789.");
+        char *ip;
+        if (len && serial[len] == ':') {
+            ip = strdup(serial);
+            if (!ip) {
+                LOG_OOM();
+                return false;
+            }
+            ip[len] = '\0';
+        } else {
+            ip = sc_adb_get_device_ip(&server->intr, serial, 0);
+            if (!ip) {
+                LOGE("Device IP not found, specify it with --tunnel-host=");
+                return false;
+            }
+        }
+
+        bool ok = net_parse_ipv4(ip, &server->direct_host);
+        free(ip);
+        if (!ok) {
+            // error already logged
+            return false;
+        }
+    }
+
+    server->direct_port = params->tunnel_port ? params->tunnel_port
+                                              : params->port_range.first;
+    if (!server->direct_port) {
+        server->direct_port = DEFAULT_LOCAL_PORT_RANGE_FIRST;
+    }
+
+    do {
+        if (!sc_secure_rand(&server->direct_auth_token,
+                            sizeof(server->direct_auth_token))) {
+            return false;
+        }
+    } while (!server->direct_auth_token);
+
+    return sc_secure_rand(server->direct_udp_key,
+                          sizeof(server->direct_udp_key));
+}
+
+/**
+ * Open a UDP socket to receive the video stream
+ *
+ * The client sends the first datagrams, so that the server knows its address,
+ * and any firewall between them accepts the datagrams sent by the server.
+ */
+static sc_socket
+sc_server_connect_udp(struct sc_server *server) {
+    struct sc_udp_auth auth;
+    if (!sc_udp_auth_init(&auth, server->direct_udp_key)) {
+        return SC_SOCKET_NONE;
+    }
+
+    sc_socket socket = net_udp_socket();
+    if (socket == SC_SOCKET_NONE) {
+        sc_udp_auth_destroy(&auth);
+        return SC_SOCKET_NONE;
+    }
+
+    // Best effort, error already logged
+    net_set_recv_buf(socket, SC_DIRECT_UDP_VIDEO_RECV_BUF);
+
+    // This does not block for a UDP socket. Once connected, only the datagrams
+    // received from this address are accepted.
+    if (!net_connect(socket, server->direct_host, server->direct_port)) {
+        goto error;
+    }
+
+    uint8_t hello[SC_DIRECT_UDP_HANDSHAKE_SIZE];
+    sc_write32be(hello, SC_DIRECT_UDP_HELLO_MAGIC);
+    sc_write64be(&hello[4], server->direct_auth_token);
+    sc_write32be(&hello[12], server->params.scid);
+
+    // Only the magic (and the tag) differs
+    uint8_t expected_ack[SC_DIRECT_UDP_HANDSHAKE_CONTENT_SIZE];
+    memcpy(expected_ack, hello, sizeof(expected_ack));
+    sc_write32be(expected_ack, SC_DIRECT_UDP_ACK_MAGIC);
+
+    sc_udp_auth_sign(&auth, hello, SC_DIRECT_UDP_HANDSHAKE_CONTENT_SIZE);
+
+    for (unsigned attempts = 40; attempts; --attempts) {
+        if (sc_intr_is_interrupted(&server->intr)) {
+            goto error;
+        }
+
+        sc_tick deadline = sc_tick_now() + SC_TICK_FROM_MS(50);
+
+        // Ignore errors: datagrams may be lost anyway, and a previous "port
+        // unreachable" may be reported here
+        net_send(socket, hello, sizeof(hello));
+
+        for (;;) {
+            sc_tick remaining = deadline - sc_tick_now();
+            if (remaining <= 0) {
+                break;
+            }
+
+            // Round up to avoid a busy loop during the last millisecond
+            int timeout_ms = SC_TICK_TO_MS(remaining) + 1;
+
+            // Any UDP datagram fits, to detect any other datagram
+            uint8_t buf[65536];
+            ssize_t r = net_recv_timeout(socket, buf, sizeof(buf), timeout_ms);
+            size_t len = MAX(r, 0);
+            bool authentic = sc_udp_auth_verify(&auth, buf, &len);
+            if (authentic && len == sizeof(expected_ack)
+                    && !memcmp(buf, expected_ack, sizeof(expected_ack))) {
+                LOGD("UDP video socket connected");
+                sc_udp_auth_destroy(&auth);
+                return socket;
+            }
+
+            if (authentic && len >= 4
+                    && sc_read32be(buf) == SC_DIRECT_UDP_VIDEO_MAGIC) {
+                // The acks have been lost, but the device only sends video once
+                // it has accepted the client. This datagram is dropped, the
+                // demuxer will recover like for any other loss.
+                LOGD("UDP video socket connected (without ack)");
+                sc_udp_auth_destroy(&auth);
+                return socket;
+            }
+
+            if (r < 0) {
+                // Typically "port unreachable", the server is not ready
+                if (!sc_server_sleep(server, deadline)) {
+                    goto error;
+                }
+                break;
+            }
+        }
+    }
+
+    LOGE("No response from the device over UDP (port %" PRIu16 ")",
+         server->direct_port);
+
+error:
+    sc_udp_auth_destroy(&auth);
+    net_close(socket);
+    return SC_SOCKET_NONE;
+}
+
 static bool
 sc_server_connect_to(struct sc_server *server, struct sc_server_info *info) {
     struct sc_adb_tunnel *tunnel = &server->tunnel;
 
-    assert(tunnel->enabled);
+    bool direct = server->params.direct_tcp;
+    // There is no adb tunnel for a direct connection
+    assert(tunnel->enabled == !direct);
 
     const char *serial = server->serial;
     assert(serial);
@@ -632,7 +1021,8 @@ sc_server_connect_to(struct sc_server *server, struct sc_server_info *info) {
     sc_socket video_socket = SC_SOCKET_NONE;
     sc_socket audio_socket = SC_SOCKET_NONE;
     sc_socket control_socket = SC_SOCKET_NONE;
-    if (!tunnel->forward) {
+    sc_socket video_udp_socket = SC_SOCKET_NONE;
+    if (!direct && !tunnel->forward) {
         if (video) {
             video_socket =
                 net_accept_intr(&server->intr, tunnel->server_socket);
@@ -657,14 +1047,26 @@ sc_server_connect_to(struct sc_server *server, struct sc_server_info *info) {
             }
         }
     } else {
-        uint32_t tunnel_host = server->params.tunnel_host;
-        if (!tunnel_host) {
-            tunnel_host = IPV4_LOCALHOST;
-        }
+        uint32_t tunnel_host;
+        uint16_t tunnel_port;
+        if (direct) {
+            tunnel_host = server->direct_host;
+            tunnel_port = server->direct_port;
+            LOGI("Connecting directly to %u.%u.%u.%u:%" PRIu16 "...",
+                 (unsigned) (tunnel_host >> 24),
+                 (unsigned) (tunnel_host >> 16) & 0xFF,
+                 (unsigned) (tunnel_host >> 8) & 0xFF,
+                 (unsigned) tunnel_host & 0xFF, tunnel_port);
+        } else {
+            tunnel_host = server->params.tunnel_host;
+            if (!tunnel_host) {
+                tunnel_host = IPV4_LOCALHOST;
+            }
 
-        uint16_t tunnel_port = server->params.tunnel_port;
-        if (!tunnel_port) {
-            tunnel_port = tunnel->local_port;
+            tunnel_port = server->params.tunnel_port;
+            if (!tunnel_port) {
+                tunnel_port = tunnel->local_port;
+            }
         }
 
         unsigned attempts = 100;
@@ -672,6 +1074,10 @@ sc_server_connect_to(struct sc_server *server, struct sc_server_info *info) {
         sc_socket first_socket = connect_to_server(server, attempts, delay,
                                                    tunnel_host, tunnel_port);
         if (first_socket == SC_SOCKET_NONE) {
+            if (direct && !sc_intr_is_interrupted(&server->intr)) {
+                LOGE("Could not connect directly to the device. Make sure that "
+                     "it is reachable from this computer over the network.");
+            }
             goto fail;
         }
 
@@ -687,8 +1093,8 @@ sc_server_connect_to(struct sc_server *server, struct sc_server_info *info) {
                 if (audio_socket == SC_SOCKET_NONE) {
                     goto fail;
                 }
-                bool ok = net_connect_intr(&server->intr, audio_socket,
-                                           tunnel_host, tunnel_port);
+                bool ok = connect_socket(server, audio_socket, tunnel_host,
+                                         tunnel_port);
                 if (!ok) {
                     goto fail;
                 }
@@ -703,8 +1109,8 @@ sc_server_connect_to(struct sc_server *server, struct sc_server_info *info) {
                 if (control_socket == SC_SOCKET_NONE) {
                     goto fail;
                 }
-                bool ok = net_connect_intr(&server->intr, control_socket,
-                                           tunnel_host, tunnel_port);
+                bool ok = connect_socket(server, control_socket, tunnel_host,
+                                         tunnel_port);
                 if (!ok) {
                     goto fail;
                 }
@@ -720,9 +1126,11 @@ sc_server_connect_to(struct sc_server *server, struct sc_server_info *info) {
         (void) ok; // error already logged
     }
 
-    // we don't need the adb tunnel anymore
-    sc_adb_tunnel_close(tunnel, &server->intr, serial,
-                        server->device_socket_name);
+    if (tunnel->enabled) {
+        // we don't need the adb tunnel anymore
+        sc_adb_tunnel_close(tunnel, &server->intr, serial,
+                            server->device_socket_name);
+    }
 
     sc_socket first_socket = video ? video_socket
                            : audio ? audio_socket
@@ -734,6 +1142,13 @@ sc_server_connect_to(struct sc_server *server, struct sc_server_info *info) {
         goto fail;
     }
 
+    if (server->params.direct_udp && video) {
+        video_udp_socket = sc_server_connect_udp(server);
+        if (video_udp_socket == SC_SOCKET_NONE) {
+            goto fail;
+        }
+    }
+
     assert(!video || video_socket != SC_SOCKET_NONE);
     assert(!audio || audio_socket != SC_SOCKET_NONE);
     assert(!control || control_socket != SC_SOCKET_NONE);
@@ -741,6 +1156,7 @@ sc_server_connect_to(struct sc_server *server, struct sc_server_info *info) {
     server->video_socket = video_socket;
     server->audio_socket = audio_socket;
     server->control_socket = control_socket;
+    server->video_udp_socket = video_udp_socket;
 
     return true;
 
@@ -1059,7 +1475,7 @@ run_server(void *data) {
     assert(serial);
     LOGD("Device serial: %s", serial);
 
-    ok = push_server(&server->intr, serial);
+    ok = push_server(server);
     if (!ok) {
         goto error_connection_failed;
     }
@@ -1094,9 +1510,13 @@ run_server(void *data) {
     assert(r == sizeof(SC_SOCKET_NAME_PREFIX) - 1 + 8);
     assert(server->device_socket_name);
 
-    ok = sc_adb_tunnel_open(&server->tunnel, &server->intr, serial,
-                            server->device_socket_name, params->port_range,
-                            params->force_adb_forward);
+    if (params->direct_tcp) {
+        ok = sc_server_init_direct(server);
+    } else {
+        ok = sc_adb_tunnel_open(&server->tunnel, &server->intr, serial,
+                                server->device_socket_name, params->port_range,
+                                params->force_adb_forward);
+    }
     if (!ok) {
         goto error_connection_failed;
     }
@@ -1104,8 +1524,10 @@ run_server(void *data) {
     // server will connect to our server socket
     sc_pid pid = execute_server(server, params);
     if (pid == SC_PROCESS_NONE) {
-        sc_adb_tunnel_close(&server->tunnel, &server->intr, serial,
-                            server->device_socket_name);
+        if (server->tunnel.enabled) {
+            sc_adb_tunnel_close(&server->tunnel, &server->intr, serial,
+                                server->device_socket_name);
+        }
         goto error_connection_failed;
     }
 
@@ -1117,8 +1539,10 @@ run_server(void *data) {
     if (!ok) {
         sc_process_terminate(pid);
         sc_process_wait(pid, true); // ignore exit code
-        sc_adb_tunnel_close(&server->tunnel, &server->intr, serial,
-                            server->device_socket_name);
+        if (server->tunnel.enabled) {
+            sc_adb_tunnel_close(&server->tunnel, &server->intr, serial,
+                                server->device_socket_name);
+        }
         goto error_connection_failed;
     }
 
@@ -1147,6 +1571,11 @@ run_server(void *data) {
     if (server->video_socket != SC_SOCKET_NONE) {
         // There is no video_socket if --no-video is set
         net_interrupt(server->video_socket);
+    }
+
+    if (server->video_udp_socket != SC_SOCKET_NONE) {
+        // There is a video_udp_socket only if --direct-udp is set
+        net_interrupt(server->video_udp_socket);
     }
 
     if (server->audio_socket != SC_SOCKET_NONE) {
@@ -1227,9 +1656,13 @@ sc_server_destroy(struct sc_server *server) {
     if (server->control_socket != SC_SOCKET_NONE) {
         net_close(server->control_socket);
     }
+    if (server->video_udp_socket != SC_SOCKET_NONE) {
+        net_close(server->video_udp_socket);
+    }
 
     free(server->serial);
     free(server->device_socket_name);
+    free(server->device_server_path);
     sc_intr_destroy(&server->intr);
     sc_cond_destroy(&server->cond_stopped);
     sc_mutex_destroy(&server->mutex);

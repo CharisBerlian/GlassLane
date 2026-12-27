@@ -68,6 +68,14 @@ bool
 sc_controller_push_msg(struct sc_controller *controller,
                        const struct sc_control_msg *msg);
 
+/**
+ * Request the device to produce a video key frame as soon as possible
+ *
+ * Return false if the request could not be queued.
+ */
+bool
+sc_controller_request_sync_frame(struct sc_controller *controller);
+
 void
 sc_controller_resize_display(struct sc_controller *controller,
                              uint16_t width, uint16_t height);

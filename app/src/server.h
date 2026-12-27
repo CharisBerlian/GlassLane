@@ -8,6 +8,7 @@
 
 #include "adb/adb_tunnel.h"
 #include "options.h"
+#include "udp_auth.h"
 #include "util/intr.h"
 #include "util/net.h"
 #include "util/thread.h"
@@ -43,6 +44,7 @@ struct sc_server_params {
     uint16_t max_size;
     uint8_t min_size_alignment;
     uint32_t video_bit_rate;
+    bool limit_video_bit_rate;
     uint32_t audio_bit_rate;
     const char *max_fps; // float to be parsed by the server
     const char *angle; // float to be parsed by the server
@@ -60,6 +62,10 @@ struct sc_server_params {
     bool show_touches;
     bool stay_awake;
     bool force_adb_forward;
+    bool direct_tcp;
+    bool direct_udp; // implies direct_tcp
+    enum sc_direct_udp_priority direct_udp_priority;
+    bool direct_udp_resend;
     bool power_off_on_close;
     bool clipboard_autosync;
     bool downsize_on_error;
@@ -87,6 +93,17 @@ struct sc_server {
     char *serial;
     char *device_socket_name;
 
+    // Path of the server on the device, NULL to use the default path
+    char *device_server_path;
+    // If set, the server on the device must be kept for the next executions
+    bool use_cached_server;
+
+    // Only used if params.direct_tcp is set
+    uint32_t direct_host;
+    uint16_t direct_port;
+    uint64_t direct_auth_token;
+    uint8_t direct_udp_key[SC_UDP_AUTH_KEY_SIZE];
+
     sc_thread thread;
     struct sc_server_info info; // initialized once connected
 
@@ -100,6 +117,8 @@ struct sc_server {
     sc_socket video_socket;
     sc_socket audio_socket;
     sc_socket control_socket;
+    // Only if params.direct_udp is set (in addition to video_socket)
+    sc_socket video_udp_socket;
 
     const struct sc_server_callbacks *cbs;
     void *cbs_userdata;

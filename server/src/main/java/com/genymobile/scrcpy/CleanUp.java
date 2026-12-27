@@ -115,15 +115,10 @@ public final class CleanUp {
 
         boolean powerOffScreen = options.getPowerOffScreenOnClose();
 
-        try {
-            run(displayId, restoreStayOn, disableShowTouches, powerOffScreen, restoreScreenOffTimeout, restoreDisplayImePolicy);
-        } catch (IOException e) {
-            Ln.e("Clean up I/O exception", e);
-        }
-    }
+        // If there is nothing to restore yet, do not spawn the clean up process until it is needed
+        boolean spawnNow = restoreStayOn != -1 || disableShowTouches || powerOffScreen || restoreScreenOffTimeout != -1
+                || restoreDisplayImePolicy != -1;
 
-    private void run(int displayId, int restoreStayOn, boolean disableShowTouches, boolean powerOffScreen, int restoreScreenOffTimeout,
-            int restoreDisplayImePolicy) throws IOException {
         String[] cmd = {
                 "app_process",
                 "/",
@@ -134,12 +129,43 @@ public final class CleanUp {
                 String.valueOf(powerOffScreen),
                 String.valueOf(restoreScreenOffTimeout),
                 String.valueOf(restoreDisplayImePolicy),
+                String.valueOf(options.getUnlinkSelf()),
         };
+
+        try {
+            run(cmd, spawnNow, options.getUnlinkSelf());
+        } catch (IOException e) {
+            Ln.e("Clean up I/O exception", e);
+        }
+    }
+
+    /**
+     * Spawn the clean up process.
+     *
+     * @return the stream to send dynamic changes to the process
+     */
+    private static OutputStream spawn(String[] cmd, boolean shouldUnlink) throws IOException {
+        if (!new File(Server.SERVER_PATH).exists()) {
+            // The file might have been deleted by another scrcpy instance
+            Ln.w("Server file not found, the device state might not be restored on exit");
+        }
 
         ProcessBuilder builder = new ProcessBuilder(cmd);
         builder.environment().put("CLASSPATH", Server.SERVER_PATH);
-        Process process = builder.start();
-        OutputStream out = process.getOutputStream();
+        try {
+            return builder.start().getOutputStream();
+        } catch (IOException e) {
+            // The clean up process will not delete the server file
+            if (shouldUnlink) {
+                unlinkSelf();
+            }
+            throw e;
+        }
+    }
+
+    private void run(String[] cmd, boolean spawnNow, boolean shouldUnlink) throws IOException {
+        // Never closed explicitly: the clean up process must detect the death of this process (in any way), not the end of this thread
+        OutputStream out = spawnNow ? spawn(cmd, shouldUnlink) : null;
 
         boolean localInterrupted;
         do {
@@ -159,10 +185,21 @@ public final class CleanUp {
                 pendingChanges = 0;
             }
             if ((localPendingChanges & PENDING_CHANGE_DISPLAY_POWER) != 0) {
-                out.write(localPendingRestoreDisplayPower ? 1 : 0);
-                out.flush();
+                if (out == null && localPendingRestoreDisplayPower) {
+                    out = spawn(cmd, shouldUnlink);
+                }
+                // If the clean up process is not started, there is no display power to restore
+                if (out != null) {
+                    out.write(localPendingRestoreDisplayPower ? 1 : 0);
+                    out.flush();
+                }
             }
         } while (!localInterrupted);
+
+        if (out == null && shouldUnlink) {
+            // The clean up process deletes the server file on start, but it has never been started
+            unlinkSelf();
+        }
     }
 
     public synchronized void setRestoreDisplayPower(boolean restoreDisplayPower) {
@@ -191,7 +228,9 @@ public final class CleanUp {
         } catch (ErrnoException e) {
             Ln.e("setsid() failed", e);
         }
-        unlinkSelf();
+        if (Boolean.parseBoolean(args[6])) {
+            unlinkSelf();
+        }
 
         // Needed for workarounds
         prepareMainLooper();

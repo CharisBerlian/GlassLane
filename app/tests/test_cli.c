@@ -47,6 +47,7 @@ static void test_options(void) {
         "scrcpy",
         "--always-on-top",
         "--video-bit-rate", "5M",
+        "--limit-video-bit-rate",
         "--crop", "100:200:300:400",
         "--fullscreen",
         "--max-fps", "30",
@@ -75,6 +76,7 @@ static void test_options(void) {
     const struct scrcpy_options *opts = &args.opts;
     assert(opts->always_on_top);
     assert(opts->video_bit_rate == 5000000);
+    assert(opts->limit_video_bit_rate);
     assert(!strcmp(opts->crop, "100:200:300:400"));
     assert(opts->fullscreen);
     assert(!strcmp(opts->max_fps, "30"));
@@ -150,6 +152,61 @@ static void test_list_options(void) {
                         | SC_OPTION_LIST_APPS));
 }
 
+static void test_direct_options(void) {
+    struct scrcpy_cli_args args = {
+        .opts = scrcpy_options_default,
+        .help = false,
+        .version = false,
+    };
+
+    assert(!args.opts.direct_tcp);
+    assert(!args.opts.direct_udp);
+
+    char *argv[] = {"scrcpy", "--direct-tcp", "--tunnel-host", "192.168.1.2"};
+    bool ok = scrcpy_init_from_argv(&args, ARRAY_LEN(argv), argv);
+    assert(ok);
+    assert(args.opts.direct_tcp);
+    assert(!args.opts.direct_udp);
+    assert(args.opts.tunnel_host == 0xC0A80102);
+    // There is no adb tunnel
+    assert(!args.opts.force_adb_forward);
+
+    args.opts = scrcpy_options_default;
+
+    char *argv2[] = {"scrcpy", "--direct-udp"};
+    ok = scrcpy_init_from_argv(&args, ARRAY_LEN(argv2), argv2);
+    assert(ok);
+    assert(args.opts.direct_udp);
+    // --direct-udp implies --direct-tcp
+    assert(args.opts.direct_tcp);
+    assert(args.opts.direct_udp_priority == SC_DIRECT_UDP_PRIORITY_HIGH);
+
+    args.opts = scrcpy_options_default;
+
+    char *argv3[] = {"scrcpy", "--direct-udp", "--direct-udp-priority=low"};
+    ok = scrcpy_init_from_argv(&args, ARRAY_LEN(argv3), argv3);
+    assert(ok);
+    assert(args.opts.direct_udp);
+    assert(args.opts.direct_udp_priority == SC_DIRECT_UDP_PRIORITY_LOW);
+    assert(!args.opts.direct_udp_resend);
+    assert(!args.opts.print_udp_stats);
+
+    args.opts = scrcpy_options_default;
+
+    char *argv5[] = {"scrcpy", "--direct-udp", "--direct-udp-resend",
+                     "--print-udp-stats"};
+    ok = scrcpy_init_from_argv(&args, ARRAY_LEN(argv5), argv5);
+    assert(ok);
+    assert(args.opts.direct_udp_resend);
+    assert(args.opts.print_udp_stats);
+
+    args.opts = scrcpy_options_default;
+
+    char *argv4[] = {"scrcpy", "--direct-udp", "--direct-udp-priority=other"};
+    ok = scrcpy_init_from_argv(&args, ARRAY_LEN(argv4), argv4);
+    assert(!ok);
+}
+
 static void test_parse_shortcut_mods(void) {
     uint8_t mods;
     bool ok;
@@ -193,6 +250,7 @@ int main(int argc, char *argv[]) {
     test_options();
     test_options2();
     test_list_options();
+    test_direct_options();
     test_parse_shortcut_mods();
     return 0;
 }

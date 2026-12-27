@@ -48,8 +48,13 @@ net_init(void);
 void
 net_cleanup(void);
 
+// Create a TCP socket
 sc_socket
 net_socket(void);
+
+// Create a UDP socket
+sc_socket
+net_udp_socket(void);
 
 bool
 net_connect(sc_socket socket, uint32_t addr, uint16_t port);
@@ -66,6 +71,29 @@ net_recv(sc_socket socket, void *buf, size_t len);
 
 ssize_t
 net_recv_all(sc_socket socket, void *buf, size_t len);
+
+/**
+ * Like net_recv(), but wait at most `timeout_ms` milliseconds for data
+ *
+ * Return 0 on timeout.
+ */
+ssize_t
+net_recv_timeout(sc_socket socket, void *buf, size_t len, int timeout_ms);
+
+/**
+ * Wait until at least one of the two sockets is readable
+ *
+ * A socket is also reported as readable on end-of-stream or if it has a
+ * pending error (in that case, the next call to net_recv() will not block).
+ *
+ * On timeout, return true with both flags set to false.
+ *
+ * Return false on error (typically if one of the sockets has been closed by
+ * net_interrupt()).
+ */
+bool
+net_select_read2(sc_socket s1, sc_socket s2, int timeout_ms, bool *s1_ready,
+                 bool *s2_ready);
 
 ssize_t
 net_send(sc_socket socket, const void *buf, size_t len);
@@ -86,6 +114,10 @@ net_close(sc_socket socket);
 // Disable Nagle's algorithm (if tcp_nodelay is true)
 bool
 net_set_tcp_nodelay(sc_socket socket, bool tcp_nodelay);
+
+// Set the size of the receive buffer, in bytes (SO_RCVBUF)
+bool
+net_set_recv_buf(sc_socket socket, int size);
 
 /**
  * Parse `ip` "xxx.xxx.xxx.xxx" to an IPv4 host representation

@@ -1,0 +1,58 @@
+GlassLane
+Copyright (C) 2026 CharisBerlian
+https://github.com/CharisBerlian/GlassLane
+
+GlassLane is based on scrcpy 5.2.
+Copyright (C) 2018 Genymobile
+Copyright (C) 2018-2026 Romain Vimont
+https://github.com/Genymobile/scrcpy
+
+Both are licensed under the Apache License 2.0. See LICENSE.
+
+GlassLane is an unofficial project. It is not made or endorsed by Genymobile
+or the authors of scrcpy.
+
+Changes to scrcpy
+-----------------
+
+The app in the "gui" folder, the UDP and data limit code, and their tests are
+new. Files only needed for other systems, and the documentation of scrcpy, were
+removed. These files of scrcpy were changed:
+
+  .gitignore
+  README.md
+  app/meson.build
+  app/src/adb/adb.c
+  app/src/adb/adb.h
+  app/src/cli.c
+  app/src/control_msg.c
+  app/src/control_msg.h
+  app/src/controller.c
+  app/src/controller.h
+  app/src/demuxer.c
+  app/src/demuxer.h
+  app/src/options.c
+  app/src/options.h
+  app/src/scrcpy.c
+  app/src/server.c
+  app/src/server.h
+  app/src/util/net.c
+  app/src/util/net.h
+  app/src/util/vecdeque.h
+  app/tests/test_cli.c
+  app/tests/test_control_msg_serialize.c
+  app/tests/test_vecdeque.c
+  release/build_windows.sh
+  server/src/main/java/com/genymobile/scrcpy/CleanUp.java
+  server/src/main/java/com/genymobile/scrcpy/Options.java
+  server/src/main/java/com/genymobile/scrcpy/Server.java
+  server/src/main/java/com/genymobile/scrcpy/control/ControlChannel.java
+  server/src/main/java/com/genymobile/scrcpy/control/ControlMessage.java
+  server/src/main/java/com/genymobile/scrcpy/control/ControlMessageReader.java
+  server/src/main/java/com/genymobile/scrcpy/control/Controller.java
+  server/src/main/java/com/genymobile/scrcpy/device/DesktopConnection.java
+  server/src/main/java/com/genymobile/scrcpy/device/Streamer.java
+  server/src/main/java/com/genymobile/scrcpy/util/IO.java
+  server/src/main/java/com/genymobile/scrcpy/video/CaptureControl.java
+  server/src/main/java/com/genymobile/scrcpy/video/SurfaceEncoder.java
+  server/src/test/java/com/genymobile/scrcpy/control/ControlMessageReaderTest.java

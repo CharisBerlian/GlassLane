@@ -1,0 +1,7 @@
+.tools/
+bin/
+obj/
+**/NuGet/Migrations/
+# Drawn by GlassLane.exe --screenshot. Only the one on the front page is kept.
+screenshots/*
+!screenshots/live-1366x768.png

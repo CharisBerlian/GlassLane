@@ -17,6 +17,7 @@ import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Surface;
@@ -41,6 +42,8 @@ public class SurfaceEncoder implements AsyncProcessor {
     private final String encoderName;
     private final List<CodecOption> codecOptions;
     private final int videoBitRate;
+    private final BitRateLimiter bitRateLimiter; // null if disabled
+    private final int iFrameInterval;
     private final int maxSize;
     private final float maxFps;
     private final boolean downsizeOnError;
@@ -61,7 +64,9 @@ public class SurfaceEncoder implements AsyncProcessor {
         this.capture = capture;
         this.captureControl = capture.getCaptureControl();
         this.streamer = streamer;
+        this.iFrameInterval = options.isDirectUdp() && !options.getControl() ? 2 : DEFAULT_I_FRAME_INTERVAL;
         this.videoBitRate = options.getVideoBitRate();
+        this.bitRateLimiter = options.getLimitVideoBitRate() ? new BitRateLimiter(videoBitRate) : null;
         this.maxSize = options.getMaxSize();
         this.maxFps = options.getMaxFps();
         this.codecOptions = options.getVideoCodecOptions();
@@ -74,7 +79,7 @@ public class SurfaceEncoder implements AsyncProcessor {
     private void streamCapture() throws IOException, ConfigurationException {
         Codec codec = streamer.getCodec();
         MediaCodec mediaCodec = createMediaCodec(codec, encoderName);
-        MediaFormat format = createFormat(codec.getMimeType(), videoBitRate, maxFps, codecOptions);
+        MediaFormat format = createFormat(codec.getMimeType(), videoBitRate, maxFps, iFrameInterval, codecOptions);
 
         MediaCodecInfo.VideoCapabilities caps;
         int alignment;
@@ -123,6 +128,10 @@ public class SurfaceEncoder implements AsyncProcessor {
 
                 format.setInteger(MediaFormat.KEY_WIDTH, size.getWidth());
                 format.setInteger(MediaFormat.KEY_HEIGHT, size.getHeight());
+                if (bitRateLimiter != null) {
+                    bitRateLimiter.restart();
+                    format.setInteger(MediaFormat.KEY_BIT_RATE, bitRateLimiter.getTarget());
+                }
 
                 Surface surface = null;
                 boolean mediaCodecStarted = false;
@@ -258,29 +267,55 @@ public class SurfaceEncoder implements AsyncProcessor {
     private void encode(MediaCodec codec, Streamer streamer) throws IOException {
         MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
 
-        boolean eos;
-        do {
-            int outputBufferId = codec.dequeueOutputBuffer(bufferInfo, -1);
-            try {
-                eos = (bufferInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
-                // On EOS, there might be data or not, depending on bufferInfo.size
-                if (outputBufferId >= 0 && bufferInfo.size > 0) {
-                    boolean isConfig = (bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
-                    if (!isConfig) {
-                        // If this is not a config packet, then it contains a frame
-                        firstFrameSent = true;
-                        consecutiveErrors = 0;
-                    }
+        AsyncPacketWriter asyncWriter = new AsyncPacketWriter(streamer, captureControl::requestSyncFrame);
 
-                    ByteBuffer codecBuffer = codec.getOutputBuffer(outputBufferId);
-                    streamer.writePacket(codecBuffer, bufferInfo);
+        boolean eos = false;
+        asyncWriter.start();
+        try {
+            do {
+                int outputBufferId = codec.dequeueOutputBuffer(bufferInfo, -1);
+                if (outputBufferId < 0) {
+                    continue;
                 }
-            } finally {
-                if (outputBufferId >= 0) {
+                try {
+                    // The EOS buffer may also contain a final frame.
+                    if (bufferInfo.size > 0) {
+                        ByteBuffer codecBuffer = codec.getOutputBuffer(outputBufferId);
+                        asyncWriter.enqueue(codecBuffer, bufferInfo);
+                        if ((bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                            firstFrameSent = true;
+                            consecutiveErrors = 0;
+                            limitBitRate(codec, bufferInfo);
+                        }
+                    }
+                } finally {
                     codec.releaseOutputBuffer(outputBufferId, false);
                 }
+                eos = (bufferInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+            } while (!eos && !stopped.get());
+        } finally {
+            if (eos && !stopped.get()) {
+                asyncWriter.finishAndClose();
+            } else {
+                asyncWriter.abortAndClose();
             }
-        } while (!eos);
+        }
+    }
+
+    private void limitBitRate(MediaCodec codec, MediaCodec.BufferInfo bufferInfo) {
+        if (bitRateLimiter == null || (bufferInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+            return;
+        }
+        boolean keyFrame = (bufferInfo.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+        if (bitRateLimiter.onFrame(bufferInfo.size, keyFrame, System.nanoTime())) {
+            int target = bitRateLimiter.getTarget();
+            Bundle params = new Bundle();
+            params.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, target);
+            codec.setParameters(params);
+            if (Ln.isEnabled(Ln.Level.VERBOSE)) {
+                Ln.v("Video bit rate requested to the encoder: " + target / 1000 + " Kbps");
+            }
+        }
     }
 
     private static MediaCodec createMediaCodec(Codec codec, String encoderName) throws IOException, ConfigurationException {
@@ -290,7 +325,8 @@ public class SurfaceEncoder implements AsyncProcessor {
                 MediaCodec mediaCodec = MediaCodec.createByCodecName(encoderName);
                 String mimeType = Codec.getMimeType(mediaCodec);
                 if (!codec.getMimeType().equals(mimeType)) {
-                    Ln.e("Video encoder type for \"" + encoderName + "\" (" + mimeType + ") does not match codec type (" + codec.getMimeType() + ")");
+                    Ln.e("Video encoder type for \"" + encoderName + "\" (" + mimeType
+                            + ") does not match codec type (" + codec.getMimeType() + ")");
                     throw new ConfigurationException("Incorrect encoder type: " + encoderName);
                 }
                 return mediaCodec;
@@ -313,7 +349,7 @@ public class SurfaceEncoder implements AsyncProcessor {
         }
     }
 
-    private static MediaFormat createFormat(String videoMimeType, int bitRate, float maxFps, List<CodecOption> codecOptions) {
+    private static MediaFormat createFormat(String videoMimeType, int bitRate, float maxFps, int iFrameInterval, List<CodecOption> codecOptions) {
         MediaFormat format = new MediaFormat();
         format.setString(MediaFormat.KEY_MIME, videoMimeType);
         format.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
@@ -323,7 +359,7 @@ public class SurfaceEncoder implements AsyncProcessor {
         if (Build.VERSION.SDK_INT >= AndroidVersions.API_24_ANDROID_7_0) {
             format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
         }
-        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, DEFAULT_I_FRAME_INTERVAL);
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameInterval);
         // display the very first frame, and recover from bad quality when no new frames
         format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_DELAY_US); // µs
         if (Build.VERSION.SDK_INT >= AndroidVersions.API_23_ANDROID_6_0) {
@@ -335,10 +371,25 @@ public class SurfaceEncoder implements AsyncProcessor {
             format.setInteger(MediaFormat.KEY_LATENCY, 1);
         }
         if (maxFps > 0) {
+            int roundedFps = Math.max(1, Math.round(maxFps));
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, roundedFps);
+            if (Build.VERSION.SDK_INT >= AndroidVersions.API_23_ANDROID_6_0) {
+                if (maxFps == Math.rint(maxFps)) {
+                    format.setInteger(MediaFormat.KEY_OPERATING_RATE, roundedFps);
+                } else {
+                    format.setFloat(MediaFormat.KEY_OPERATING_RATE, maxFps);
+                }
+            }
             // The key existed privately before Android 10:
             // <https://android.googlesource.com/platform/frameworks/base/+/625f0aad9f7a259b6881006ad8710adce57d1384%5E%21/>
             // <https://github.com/Genymobile/scrcpy/issues/488#issuecomment-567321437>
             format.setFloat(KEY_MAX_FPS_TO_ENCODER, maxFps);
+        }
+        if (Build.VERSION.SDK_INT >= AndroidVersions.API_29_ANDROID_10) {
+            format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+        }
+        if (Build.VERSION.SDK_INT >= AndroidVersions.API_30_ANDROID_11) {
+            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
         }
 
         if (codecOptions != null) {
