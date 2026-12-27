@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.IO;
+using System.Net.Sockets;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -59,6 +61,11 @@ static class Bridge
             RedirectStandardOutput=true, RedirectStandardError=true
         };
         foreach (var a in args) info.ArgumentList.Add(a);
+        // Our own ADB server: on the usual port (5037), other programs with another
+        // version of adb would stop it, and we would stop theirs.
+        info.Environment["ANDROID_ADB_SERVER_PORT"]=AdbPort.ToString();
+        info.Environment.Remove("ANDROID_ADB_SERVER_ADDRESS");
+        info.Environment.Remove("ADB_SERVER_SOCKET");
         return info;
     }
 
@@ -79,20 +86,65 @@ static class Bridge
         }
     }
 
-    static bool adbStarted;
+    const int AdbPort=15037;
+    static bool adbStarted, wifiTried;
 
-    // The ADB server outlives the command starting it, and would keep redirected
-    // output open. Start it once without redirection, so later reads can finish.
+    static async Task<bool> AdbAnswers(CancellationToken ct)
+    {
+        // Windows takes 2 seconds to report a closed port, an open one answers at once
+        using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(150);
+        try {
+            using var client=new TcpClient();
+            await client.ConnectAsync("127.0.0.1",AdbPort,limit.Token);
+            return true;
+        } catch (Exception) when (!ct.IsCancellationRequested) { return false; }
+    }
+
+    // Run the server directly: "adb start-server" first waits about 5 seconds for one that
+    // does not exist. Without redirection, because the server outlives this call.
     static async Task StartAdb(string adb,string folder,CancellationToken ct)
     {
         if (adbStarted) return;
-        var info=StartInfo(adb,folder,["start-server"]);
-        info.RedirectStandardOutput=info.RedirectStandardError=false;
-        using var p=Process.Start(info) ?? throw new IOException();
+        if (!await AdbAnswers(ct)) {
+            var info=StartInfo(adb,folder,["nodaemon","server"]);
+            info.RedirectStandardOutput=info.RedirectStandardError=false;
+            using var p=Process.Start(info) ?? throw new IOException();
+            var wait=Stopwatch.StartNew();
+            while (!await AdbAnswers(ct)) {
+                if (p.HasExited || wait.ElapsedMilliseconds>10000) throw new IOException();
+                await Task.Delay(50,ct);
+            }
+        }
+        adbStarted=true;
+    }
+
+    // Nobody else uses our server, and it would keep the USB phone from other programs
+    public static async Task<bool> StopAdb(string folder)
+    {
+        if (!adbStarted) return true;
+        using var self=Process.GetCurrentProcess();
+        if (Process.GetProcessesByName(self.ProcessName).Length>1) return false; // used by another window
+        try { await Read(StartInfo(Path.Combine(folder,"adb.exe"),folder,["kill-server"]),default,3000); }
+        catch (Exception) { }
+        adbStarted=false;
+        return true;
+    }
+
+    // Ask the ADB server of other programs. Running adb.exe instead could replace that server.
+    static async Task<string> AskOthers(string request,CancellationToken ct)
+    {
         using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);
-        limit.CancelAfter(10000);
-        await p.WaitForExitAsync(limit.Token);
-        adbStarted=p.ExitCode==0;
+        limit.CancelAfter(1500);
+        try {
+            using var client=new TcpClient();
+            await client.ConnectAsync("127.0.0.1",5037,limit.Token);
+            using var stream=client.GetStream();
+            await stream.WriteAsync(Encoding.ASCII.GetBytes($"{request.Length:x4}{request}"),limit.Token);
+            using var reader=new StreamReader(stream);
+            var reply=await reader.ReadToEndAsync(limit.Token);
+            return reply.StartsWith("OKAY") && reply.Length>=8 ? reply[8..] : ""; // status, length
+        } catch (Exception) when (!ct.IsCancellationRequested) { return ""; }
     }
 
     public static async Task<Snapshot> Query(string folder, Mode mode, string? selection, string last,
@@ -102,6 +154,7 @@ static class Bridge
         if (!Path.IsPathFullyQualified(folder) || !File.Exists(adb) || !File.Exists(Path.Combine(folder,"scrcpy.exe")))
             return new([],null,new(),"Choose the folder with scrcpy.exe and adb.exe in Settings.");
         Task<string> Adb(params string[] args) => Read(StartInfo(adb,folder,args),ct);
+        bool fresh = !adbStarted;
         await StartAdb(adb,folder,ct);
         List<Device> cabled = [];
         async Task<List<Device>> List()
@@ -110,7 +163,20 @@ static class Bridge
             cabled = all.Where(d => !d.Wifi).ToList();
             return all.Where(d => d.Wifi == (mode==Mode.Wifi)).ToList();
         }
+        if (mode==Mode.Wifi && !wifiTried) {
+            // A new server does not know the phone used last time
+            wifiTried=true;
+            if (!reconnect && Device.Address(last)) {
+                try { await Adb("connect",last); }
+                catch (Exception) when (!ct.IsCancellationRequested) { }
+            }
+        }
         var list = await List();
+        for (int attempt=0; fresh && mode==Mode.Usb && attempt<5 && !cabled.Any(d => d.Online); attempt++) {
+            // A new server needs a moment to find the phone on the cable
+            await Task.Delay(250,ct);
+            list = await List();
+        }
         Device? Pick() => list.Find(d => d.Id==selection) ?? list.Find(d => d.Online && d.Id==last)
                        ?? list.Find(d => d.Online) ?? list.FirstOrDefault();
         var selected = Pick();
@@ -122,6 +188,20 @@ static class Bridge
                 try { await Adb("connect",address); }
                 catch (Exception) when (!ct.IsCancellationRequested) { }
                 list = await List();
+                selected = Pick();
+            }
+        }
+        if (reconnect && selected?.Online!=true && cabled.Count==0) {
+            // Only one ADB server can use the phone's cable. The user wants it here, so take
+            // it back, and restart ours: it does not notice when the cable becomes free.
+            bool taken = Device.Parse(await AskOthers("host:devices",ct)).Any(d => !d.Wifi);
+            if (taken) await AskOthers("host:kill",ct);
+            if ((taken || mode==Mode.Usb) && await StopAdb(folder)) {
+                await StartAdb(adb,folder,ct);
+                for (int attempt=0; attempt<8 && !cabled.Any(d => d.Online); attempt++) {
+                    await Task.Delay(400,ct);
+                    list = await List();
+                }
                 selected = Pick();
             }
         }

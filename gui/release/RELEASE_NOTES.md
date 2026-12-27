@@ -2,6 +2,11 @@ Show and control your Android phone on your Windows PC, for playing or streaming
 
 **Download `GlassLane-…-win64.zip`, extract it, and open `GlassLane.exe`.** Everything is included. `README.txt` explains the first-time phone setup.
 
+**New in 1.0.1**
+- Game USB now works next to other programs that use adb, such as second-monitor apps. Before, they could take the phone or stop the picture.
+- Pressing Play takes the phone's cable back if another program is using it. Closing GlassLane frees it again.
+
+**What it does**
 - **Game Wi-Fi:** connect the cable once and press Play. GlassLane sets up Wi-Fi by itself.
 - **Game USB:** the lowest delay.
 - **Clean window:** a separate, resizable window with only the picture, for OBS. Works with both.

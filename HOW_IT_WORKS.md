@@ -68,6 +68,8 @@ This proves who sent the video, but **it does not hide it**: Game Wi-Fi is not e
 
 The phone's screen is shown inside the app, or in a separate clean window if you prefer. The app sets up Wi-Fi from the USB cable, chooses the settings above for each mode, shows live statistics, and keeps a log of each session.
 
+It also runs its own adb server on a separate port (15037). Programs with different versions of adb usually stop each other's server, which would cut the picture. Only one of them can use the cable at a time, so pressing Play takes it back, and closing the app frees it.
+
 ## Which mode uses what
 
 | | Game Wi-Fi | Game USB |

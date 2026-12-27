@@ -123,6 +123,7 @@ public partial class MainWindow
         if (running!=null) await running;
         await bridgeGate.WaitAsync();
         bridgeGate.Release();
+        if (!demo) await Bridge.StopAdb(Bridge.Folder(config));
         finished=true;
         await Dispatcher.InvokeAsync(Close,System.Windows.Threading.DispatcherPriority.Background);
     }

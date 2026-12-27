@@ -68,6 +68,7 @@ These made the biggest difference for us:
 | Problem | Try this |
 |---|---|
 | No phone is found over USB | Use another cable or USB port. Many cables only charge. Then check that USB debugging is on. |
+| The phone is found by Windows, but not by GlassLane | Another program may be using it, such as a second-monitor or phone mirroring app. Press **Play** to take it back. If that does not help, close the other program. If you once used Zadig for this phone, remove that driver. |
 | "Allow USB debugging on your phone" | Unlock the phone and accept the question. If it does not appear, unplug the cable and connect it again. |
 | No phone is found over Wi-Fi | Connect the cable and press Play once. This is needed after the phone restarts, or if its address changes. |
 | The picture works, but clicks do nothing | Turn on **USB debugging (Security settings)** in Developer options, if your phone has it. |
